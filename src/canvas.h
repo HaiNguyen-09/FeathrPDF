@@ -17,5 +17,6 @@ public:
     static int GetScrollY();
     static int GetScrollX();
     static void SetScroll(HWND hCanvas, int scrollX, int scrollY);
+    static void GetViewportInfo(HWND hCanvas, int& scrollX, int& scrollY, int& clientW, int& clientH);
     static ID2D1HwndRenderTarget* GetRenderTarget();
 };

@@ -4,7 +4,7 @@
 ; ===================================================================
 
 #define MyAppName "FeathrPDF"
-#define MyAppVersion "1.2"
+#define MyAppVersion "1.3"
 #define MyAppPublisher "h_nguynn0."
 #define MyAppExeName "FeathrPDF.exe"
 
@@ -14,7 +14,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.2.0.0
+VersionInfoVersion=1.3.0.0
 VersionInfoCompany=h_nguynn0.
 VersionInfoDescription=FeathrPDF Setup
 VersionInfoCopyright=Copyright (C) 2026 h_nguynn0. All rights reserved.

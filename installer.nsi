@@ -12,20 +12,20 @@ SetCompressor /SOLID lzma
 
 ; --- Thông tin ứng dụng ---
 !define PRODUCT_NAME "FeathrPDF"
-!define PRODUCT_VERSION "1.2"
+!define PRODUCT_VERSION "1.3"
 !define PRODUCT_PUBLISHER "h_nguynn0."
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 !define PRODUCT_PROGID "FeathrPDF.Document"
 
 ; --- Version / Metadata Resource for Windows Defender & Authenticode compliance ---
-VIProductVersion "1.2.0.0"
-VIFileVersion "1.2.0.0"
+VIProductVersion "1.3.0.0"
+VIFileVersion "1.3.0.0"
 VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
 VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
 VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
 VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 h_nguynn0. All rights reserved."
 VIAddVersionKey "FileDescription" "FeathrPDF Setup"
-VIAddVersionKey "FileVersion" "1.2.0.0"
+VIAddVersionKey "FileVersion" "1.3.0.0"
 
 Name "${PRODUCT_NAME}"
 OutFile "FeathrPDF_Setup.exe"

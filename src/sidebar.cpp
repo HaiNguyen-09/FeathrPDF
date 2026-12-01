@@ -1,15 +1,16 @@
 #include "sidebar.h"
 #include "app.h"
+#include "canvas.h"
 #include <vector>
 #include <map>
 #include <cmath>
+#include <algorithm>
 #include <dwmapi.h>
 #include <uxtheme.h>
 
-static const int ITEM_WIDTH = 140;
-static const int ITEM_THUMB_HEIGHT = 198;
-static const int ITEM_HEIGHT = 236;
-static const int ITEM_PADDING = 10;
+static const int MAX_THUMB_WIDTH = 160;
+static const int MAX_THUMB_HEIGHT = 198;
+static const int ITEM_BOTTOM_LABEL_H = 38;
 
 static int g_scrollY = 0;
 static double g_sideWheelAccumY = 0.0;
@@ -23,6 +24,120 @@ static bool g_isDragging = false;
 static bool g_isDragInside = false;
 static bool g_pendingSingleSelect = false;
 static POINT g_dragStartPt = { 0, 0 };
+
+// Interactive Minimap drag state
+static bool g_isMinimapDragging = false;
+static int g_minimapPageIdx = -1;
+static int g_minimapOffsetX = 0;
+static int g_minimapOffsetY = 0;
+
+// Card hover tracking state
+static int g_hoveredPageIdx = -1;
+static bool g_isHoverTracking = false;
+
+struct SidebarItemLayout {
+    int itemTop;     // Y offset of paper top in scroll coordinates
+    int thumbX;      // X offset in client coordinates
+    int thumbW;      // Dynamic thumbnail width
+    int thumbH;      // Dynamic thumbnail height
+    int slotHeight;  // Full slot height including label + spacing
+};
+
+static void ComputeSidebarLayout(const PDFApp& app, int clientW, std::vector<SidebarItemLayout>& outItems, int& outTotalH) {
+    outItems.clear();
+    const auto& pages = app.GetActivePages();
+    int totalPages = (int)pages.size();
+    outItems.reserve(totalPages);
+
+    int curY = 10;
+    for (int i = 0; i < totalPages; ++i) {
+        double ptW = std::max(1.0, pages[i].widthPt);
+        double ptH = std::max(1.0, pages[i].heightPt);
+        double scale = std::min((double)MAX_THUMB_WIDTH / ptW, (double)MAX_THUMB_HEIGHT / ptH);
+        int thumbW = std::max(24, (int)std::round(ptW * scale));
+        int thumbH = std::max(24, (int)std::round(ptH * scale));
+        int thumbX = std::max(12, (clientW - thumbW) / 2);
+        int slotH = thumbH + ITEM_BOTTOM_LABEL_H;
+
+        outItems.push_back({ curY, thumbX, thumbW, thumbH, slotH });
+        curY += slotH;
+    }
+    outTotalH = (totalPages > 0) ? (curY + 10) : 0;
+}
+
+static int HitTestSidebarPage(const std::vector<SidebarItemLayout>& items, int docY) {
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (docY >= items[i].itemTop - 4 && docY < items[i].itemTop + items[i].slotHeight - 4) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int HitTestDragDest(const std::vector<SidebarItemLayout>& items, int docY) {
+    for (size_t i = 0; i < items.size(); ++i) {
+        int midY = items[i].itemTop + items[i].thumbH / 2;
+        if (docY < midY) {
+            return (int)i;
+        }
+    }
+    return (int)items.size();
+}
+
+static bool ComputeActiveMinimapRect(const PDFApp& app, int pageIdx, const SidebarItemLayout& item, int scrollY,
+    RECT& outMinimapRc, bool& outIsPartial) {
+    outIsPartial = false;
+    HWND hCanvas = app.GetCanvasWindow();
+    if (!hCanvas) return false;
+    const auto& canvasPages = app.GetPages();
+    if (pageIdx < 0 || pageIdx >= (int)canvasPages.size()) return false;
+
+    int canvasScrollX = 0, canvasScrollY = 0, canvasW = 0, canvasH = 0;
+    ContinuousCanvas::GetViewportInfo(hCanvas, canvasScrollX, canvasScrollY, canvasW, canvasH);
+    if (canvasW <= 0 || canvasH <= 0) return false;
+
+    const PageInfo& p = canvasPages[pageIdx];
+    if (p.displayW <= 0 || p.displayH <= 0) return false;
+
+    int maxDispW = app.GetMaxDisplayWidth();
+    int totalW = maxDispW + 40;
+    int pageScreenX = (totalW <= canvasW)
+        ? std::max(20, (canvasW - p.displayW) / 2)
+        : (20 + (maxDispW - p.displayW) / 2 - canvasScrollX);
+
+    double leftFrac = std::clamp((double)(0 - pageScreenX) / (double)p.displayW, 0.0, 1.0);
+    double rightFrac = std::clamp((double)(canvasW - pageScreenX) / (double)p.displayW, 0.0, 1.0);
+    double topFrac = std::clamp((double)(canvasScrollY - p.layoutTop) / (double)p.displayH, 0.0, 1.0);
+    double botFrac = std::clamp((double)(canvasScrollY + canvasH - p.layoutTop) / (double)p.displayH, 0.0, 1.0);
+
+    if (rightFrac <= leftFrac || botFrac <= topFrac) return false;
+
+    outIsPartial = ((rightFrac - leftFrac) < 0.99 || (botFrac - topFrac) < 0.99);
+
+    int paperLeft = item.thumbX;
+    int paperTop = item.itemTop - scrollY;
+    int mx1 = paperLeft + (int)std::round(leftFrac * item.thumbW);
+    int mx2 = paperLeft + (int)std::round(rightFrac * item.thumbW);
+    int my1 = paperTop + (int)std::round(topFrac * item.thumbH);
+    int my2 = paperTop + (int)std::round(botFrac * item.thumbH);
+
+    // Ensure at least a 6x6 visible outline even at 600% zoom
+    if (mx2 - mx1 < 6) {
+        int cx = (mx1 + mx2) / 2;
+        mx1 = std::max(paperLeft, cx - 3);
+        mx2 = std::min(paperLeft + item.thumbW, mx1 + 6);
+        if (mx2 - mx1 < 6) mx1 = std::max(paperLeft, mx2 - 6);
+    }
+    if (my2 - my1 < 6) {
+        int cy = (my1 + my2) / 2;
+        my1 = std::max(paperTop, cy - 3);
+        my2 = std::min(paperTop + item.thumbH, my1 + 6);
+        if (my2 - my1 < 6) my1 = std::max(paperTop, my2 - 6);
+    }
+
+    outMinimapRc = { mx1, my1, mx2, my2 };
+    return true;
+}
 
 static const UINT_PTR TIMER_ID_AUTOSCROLL = 2001;
 static UINT_PTR g_autoScrollTimer = 0;
@@ -294,12 +409,14 @@ static bool ShowMoveToPositionDialog(HWND hParent, int totalPages, int currentFi
 
 static void UpdateSidebarScroll(HWND hWnd) {
     PDFApp& app = PDFApp::Instance();
-    int totalPages = app.GetPageCount();
     RECT rc;
     GetClientRect(hWnd, &rc);
+    int clientW = rc.right - rc.left;
     int clientH = rc.bottom - rc.top;
 
-    int totalH = totalPages * ITEM_HEIGHT + 20;
+    std::vector<SidebarItemLayout> items;
+    int totalH = 0;
+    ComputeSidebarLayout(app, clientW, items, totalH);
 
     SCROLLINFO si = { sizeof(SCROLLINFO) };
     si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -318,26 +435,25 @@ static void UpdateSidebarScroll(HWND hWnd) {
 void NavigationSidebar::ScrollToPage(HWND hSidebar, int pageIdx) {
     if (!hSidebar) return;
     PDFApp& app = PDFApp::Instance();
-    int totalPages = app.GetPageCount();
-    if (pageIdx < 0 || pageIdx >= totalPages) return;
-
     RECT rc;
     GetClientRect(hSidebar, &rc);
+    int clientW = rc.right - rc.left;
     int clientH = rc.bottom - rc.top;
     if (clientH <= 0) return;
 
-    int totalH = totalPages * ITEM_HEIGHT + 20;
-    int maxScrollY = std::max(0, totalH - clientH);
+    std::vector<SidebarItemLayout> items;
+    int totalH = 0;
+    ComputeSidebarLayout(app, clientW, items, totalH);
+    if (pageIdx < 0 || pageIdx >= (int)items.size()) return;
 
-    int itemTop = pageIdx * ITEM_HEIGHT + 10;
-    int itemBottom = itemTop + ITEM_HEIGHT - 10;
+    int maxScrollY = std::max(0, totalH - clientH);
+    int itemTop = items[pageIdx].itemTop;
+    int itemBottom = itemTop + items[pageIdx].slotHeight - 10;
 
     int newScrollY = g_scrollY;
     if (itemTop < g_scrollY) {
-        // Thumbnail is above visible viewport: scroll up just enough so it's comfortably visible
         newScrollY = std::max(0, itemTop - 10);
     } else if (itemBottom > g_scrollY + clientH) {
-        // Thumbnail is below visible viewport: scroll down just enough so it's comfortably visible
         newScrollY = std::min(maxScrollY, itemBottom + 10 - clientH);
     }
 
@@ -375,9 +491,23 @@ void NavigationSidebar::PruneThumbnails(HWND hSidebar) {
     if (!hSidebar) return;
     RECT rc;
     GetClientRect(hSidebar, &rc);
+    int clientW = rc.right - rc.left;
     int clientH = rc.bottom - rc.top;
-    int firstVisible = std::max(0, (g_scrollY - 10) / ITEM_HEIGHT);
-    int lastVisible = (g_scrollY + clientH + 10) / ITEM_HEIGHT;
+
+    std::vector<SidebarItemLayout> items;
+    int totalH = 0;
+    ComputeSidebarLayout(PDFApp::Instance(), clientW, items, totalH);
+
+    int firstVisible = (int)items.size();
+    int lastVisible = -1;
+    for (int i = 0; i < (int)items.size(); ++i) {
+        int top = items[i].itemTop;
+        int bot = top + items[i].slotHeight;
+        if (bot >= g_scrollY && top <= g_scrollY + clientH) {
+            if (i < firstVisible) firstVisible = i;
+            if (i > lastVisible) lastVisible = i;
+        }
+    }
 
     for (auto it = g_thumbCache.begin(); it != g_thumbCache.end(); ) {
         if (it->first < firstVisible - 2 || it->first > lastVisible + 2) {
@@ -427,8 +557,11 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
         int action = LOWORD(wParam);
         RECT rc;
         GetClientRect(hWnd, &rc);
+        int clientW = rc.right - rc.left;
         int clientH = rc.bottom - rc.top;
-        int totalH = app.GetPageCount() * ITEM_HEIGHT + 20;
+        std::vector<SidebarItemLayout> items;
+        int totalH = 0;
+        ComputeSidebarLayout(app, clientW, items, totalH);
 
         switch (action) {
         case SB_LINEUP: g_scrollY -= 30; break;
@@ -457,8 +590,11 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
 
             RECT rc;
             GetClientRect(hWnd, &rc);
+            int clientW = rc.right - rc.left;
             int clientH = rc.bottom - rc.top;
-            int totalH = app.GetPageCount() * ITEM_HEIGHT + 20;
+            std::vector<SidebarItemLayout> items;
+            int totalH = 0;
+            ComputeSidebarLayout(app, clientW, items, totalH);
             int maxScrollY = std::max(0, totalH - clientH);
 
             int targetY = g_scrollY - moveY;
@@ -481,8 +617,11 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
 
             RECT rc;
             GetClientRect(hWnd, &rc);
+            int clientW = rc.right - rc.left;
             int clientH = rc.bottom - rc.top;
-            int totalH = app.GetPageCount() * ITEM_HEIGHT + 20;
+            std::vector<SidebarItemLayout> items;
+            int totalH = 0;
+            ComputeSidebarLayout(app, clientW, items, totalH);
             int maxScrollY = std::max(0, totalH - clientH);
 
             int prevScrollY = g_scrollY;
@@ -496,13 +635,8 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                 GetCursorPos(&curPt);
                 ScreenToClient(hWnd, &curPt);
 
-                int hoverY = curPt.y + g_scrollY;
-                if (hoverY < 0) hoverY = 0;
-                int hoverIdx = hoverY / ITEM_HEIGHT;
-                int relY = hoverY % ITEM_HEIGHT;
-                int totalPages = app.GetPageCount();
-                g_dragDest = (relY > ITEM_HEIGHT / 2) ? hoverIdx + 1 : hoverIdx;
-                g_dragDest = std::max(0, std::min(totalPages, g_dragDest));
+                int hoverY = std::max(0, (int)curPt.y + g_scrollY);
+                g_dragDest = HitTestDragDest(items, hoverY);
 
                 InvalidateRect(hWnd, NULL, FALSE);
             }
@@ -512,6 +646,10 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_SETCURSOR: {
+        if (g_isMinimapDragging) {
+            SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+            return TRUE;
+        }
         if (g_isDragging) {
             if (g_isDragInside) {
                 SetCursor(LoadCursor(NULL, IDC_ARROW));
@@ -524,6 +662,11 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_CAPTURECHANGED: {
+        if (g_isMinimapDragging && (HWND)lParam != hWnd) {
+            g_isMinimapDragging = false;
+            g_minimapPageIdx = -1;
+            InvalidateRect(hWnd, NULL, FALSE);
+        }
         if (g_isDragging && (HWND)lParam != hWnd) {
             StopAutoScroll(hWnd);
             g_isDragging = false;
@@ -538,10 +681,20 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
 
     case WM_DESTROY: {
         StopAutoScroll(hWnd);
+        g_hoveredPageIdx = -1;
+        g_isHoverTracking = false;
         break;
     }
 
     case WM_KEYDOWN: {
+        if (wParam == VK_ESCAPE && g_isMinimapDragging) {
+            ReleaseCapture();
+            g_isMinimapDragging = false;
+            g_minimapPageIdx = -1;
+            SetCursor(LoadCursor(NULL, IDC_ARROW));
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
         if (wParam == VK_ESCAPE && g_isDragging) {
             ReleaseCapture();
             StopAutoScroll(hWnd);
@@ -556,6 +709,12 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
         }
         if (wParam == VK_DELETE) {
             app.DeleteSelectedPages();
+            return 0;
+        } else if ((wParam == 'C' || wParam == 'c') && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            app.CopySelectedPages();
+            return 0;
+        } else if ((wParam == 'V' || wParam == 'v') && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            app.PastePages();
             return 0;
         } else if (wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
             app.SelectAllPages();
@@ -572,18 +731,46 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_LBUTTONDOWN: {
+        SetFocus(hWnd);
         int x = (short)LOWORD(lParam);
         int y = (short)HIWORD(lParam);
-        int clickedY = y + g_scrollY;
-        int clickedIdx = clickedY / ITEM_HEIGHT;
-        int totalPages = app.GetPageCount();
+        RECT rcClient;
+        GetClientRect(hWnd, &rcClient);
+        int clientW = rcClient.right - rcClient.left;
+
+        std::vector<SidebarItemLayout> items;
+        int totalH = 0;
+        ComputeSidebarLayout(app, clientW, items, totalH);
+        int clickedIdx = HitTestSidebarPage(items, y + g_scrollY);
+        int totalPages = (int)items.size();
 
         if (clickedIdx >= 0 && clickedIdx < totalPages) {
-            g_dragSrc = clickedIdx;
-            g_dragStartPt = { x, y };
-
             bool isShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             bool isCtrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+            // Check Interactive Viewport Minimap click-and-drag on the active page thumbnail
+            int activeIdx = app.GetActivePageIndex();
+            if (!isShift && !isCtrl && clickedIdx == activeIdx) {
+                RECT minimapRc;
+                bool isPartial = false;
+                if (ComputeActiveMinimapRect(app, activeIdx, items[activeIdx], g_scrollY, minimapRc, isPartial) && isPartial) {
+                    RECT hitRc = minimapRc;
+                    InflateRect(&hitRc, 4, 4);
+                    POINT pt = { x, y };
+                    if (PtInRect(&hitRc, pt)) {
+                        g_isMinimapDragging = true;
+                        g_minimapPageIdx = activeIdx;
+                        g_minimapOffsetX = x - minimapRc.left;
+                        g_minimapOffsetY = y - minimapRc.top;
+                        SetCapture(hWnd);
+                        SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+                        return 0;
+                    }
+                }
+            }
+
+            g_dragSrc = clickedIdx;
+            g_dragStartPt = { x, y };
 
             if (isShift) {
                 app.SelectPageRange(clickedIdx);
@@ -594,8 +781,6 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                 g_pendingSingleSelect = false;
                 app.GoToPage(clickedIdx + 1);
             } else {
-                // If clicked page is already part of the current selection,
-                // keep the selection intact in case the user wants to drag the group!
                 if (app.IsPageSelected(clickedIdx)) {
                     g_pendingSingleSelect = true;
                 } else {
@@ -612,7 +797,49 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     case WM_MOUSEMOVE: {
         int x = (short)LOWORD(lParam);
         int y = (short)HIWORD(lParam);
-        int totalPages = app.GetPageCount();
+
+        if (g_isMinimapDragging && (wParam & MK_LBUTTON)) {
+            RECT rcClient;
+            GetClientRect(hWnd, &rcClient);
+            int clientW = rcClient.right - rcClient.left;
+            std::vector<SidebarItemLayout> items;
+            int totalH = 0;
+            ComputeSidebarLayout(app, clientW, items, totalH);
+
+            if (g_minimapPageIdx >= 0 && g_minimapPageIdx < (int)items.size()) {
+                const auto& item = items[g_minimapPageIdx];
+                const auto& canvasPages = app.GetPages();
+                HWND hCanvas = app.GetCanvasWindow();
+                if (hCanvas && g_minimapPageIdx < (int)canvasPages.size()) {
+                    const PageInfo& p = canvasPages[g_minimapPageIdx];
+                    int curSX = 0, curSY = 0, canvasW = 0, canvasH = 0;
+                    ContinuousCanvas::GetViewportInfo(hCanvas, curSX, curSY, canvasW, canvasH);
+                    if (canvasW > 0 && canvasH > 0 && p.displayW > 0 && p.displayH > 0) {
+                        int paperLeft = item.thumbX;
+                        int paperTop = item.itemTop - g_scrollY;
+
+                        double visWFrac = std::min(1.0, (double)canvasW / (double)p.displayW);
+                        double visHFrac = std::min(1.0, (double)canvasH / (double)p.displayH);
+
+                        double newLeftFrac = (double)((x - g_minimapOffsetX) - paperLeft) / (double)item.thumbW;
+                        double newTopFrac = (double)((y - g_minimapOffsetY) - paperTop) / (double)item.thumbH;
+                        newLeftFrac = std::clamp(newLeftFrac, 0.0, std::max(0.0, 1.0 - visWFrac));
+                        newTopFrac = std::clamp(newTopFrac, 0.0, std::max(0.0, 1.0 - visHFrac));
+
+                        int maxDispW = app.GetMaxDisplayWidth();
+                        int totalW = maxDispW + 40;
+                        int pageDocLeft = (totalW <= canvasW)
+                            ? std::max(20, (canvasW - p.displayW) / 2)
+                            : (20 + (maxDispW - p.displayW) / 2);
+
+                        int newScrollX = (totalW <= canvasW) ? 0 : (pageDocLeft + (int)std::round(newLeftFrac * p.displayW));
+                        int newScrollY = p.layoutTop + (int)std::round(newTopFrac * p.displayH);
+                        ContinuousCanvas::SetScroll(hCanvas, newScrollX, newScrollY);
+                    }
+                }
+            }
+            return 0;
+        }
 
         if (wParam & MK_LBUTTON) {
             if (!g_isDragging && g_dragSrc >= 0) {
@@ -629,22 +856,21 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
             if (g_isDragging) {
                 RECT rcClient;
                 GetClientRect(hWnd, &rcClient);
+                int clientW = rcClient.right - rcClient.left;
                 POINT pt = { x, y };
 
                 if (PtInRect(&rcClient, pt)) {
                     g_isDragInside = true;
                     SetCursor(LoadCursor(NULL, IDC_ARROW));
 
-                    int hoverY = y + g_scrollY;
-                    if (hoverY < 0) hoverY = 0;
-                    int hoverIdx = hoverY / ITEM_HEIGHT;
-                    int relY = hoverY % ITEM_HEIGHT;
-                    g_dragDest = (relY > ITEM_HEIGHT / 2) ? hoverIdx + 1 : hoverIdx;
-                    g_dragDest = std::max(0, std::min(totalPages, g_dragDest));
+                    std::vector<SidebarItemLayout> items;
+                    int totalH = 0;
+                    ComputeSidebarLayout(app, clientW, items, totalH);
+                    int hoverY = std::max(0, y + g_scrollY);
+                    g_dragDest = HitTestDragDest(items, hoverY);
 
-                    // Edge Auto-scroll trigger (35px margin)
                     const int SCROLL_MARGIN = 35;
-                    const int SCROLL_STEP = 10; // 8 - 12 px per 30ms tick
+                    const int SCROLL_STEP = 10;
 
                     if (y < SCROLL_MARGIN) {
                         StartAutoScroll(hWnd, -SCROLL_STEP);
@@ -654,18 +880,59 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                         StopAutoScroll(hWnd);
                     }
                 } else {
-                    // Cursor is outside Sidebar (e.g. over Ribbon, Toolbar, outside window)
                     g_isDragInside = false;
                     SetCursor(LoadCursor(NULL, IDC_NO));
                     StopAutoScroll(hWnd);
                 }
                 InvalidateRect(hWnd, NULL, FALSE);
             }
+        } else {
+            if (!g_isHoverTracking) {
+                TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hWnd, 0 };
+                if (TrackMouseEvent(&tme)) {
+                    g_isHoverTracking = true;
+                }
+            }
+            RECT rcClient;
+            GetClientRect(hWnd, &rcClient);
+            int clientW = rcClient.right - rcClient.left;
+            std::vector<SidebarItemLayout> items;
+            int totalH = 0;
+            ComputeSidebarLayout(app, clientW, items, totalH);
+            int candidate = HitTestSidebarPage(items, y + g_scrollY);
+            if (candidate >= 0 && candidate < (int)items.size()) {
+                int left = items[candidate].thumbX - 8;
+                int right = items[candidate].thumbX + items[candidate].thumbW + 8;
+                if (x < left || x >= right) {
+                    candidate = -1;
+                }
+            }
+            if (candidate != g_hoveredPageIdx) {
+                g_hoveredPageIdx = candidate;
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+        }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE: {
+        g_isHoverTracking = false;
+        if (g_hoveredPageIdx != -1) {
+            g_hoveredPageIdx = -1;
+            InvalidateRect(hWnd, NULL, FALSE);
         }
         return 0;
     }
 
     case WM_LBUTTONUP: {
+        if (g_isMinimapDragging) {
+            ReleaseCapture();
+            g_isMinimapDragging = false;
+            g_minimapPageIdx = -1;
+            SetCursor(LoadCursor(NULL, IDC_ARROW));
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
         if (g_isDragging) {
             ReleaseCapture();
             StopAutoScroll(hWnd);
@@ -674,13 +941,10 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
             GetClientRect(hWnd, &rcClient);
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
 
-            // Drop Boundary Guard: Only apply drop if released INSIDE Sidebar
             if (PtInRect(&rcClient, pt) && g_isDragInside) {
                 if (g_dragDest >= 0) {
                     app.MoveSelectedPages(g_dragDest);
                 }
-            } else {
-                // Cancel drag: do not move pages, do not change selection or page order
             }
 
             g_isDragging = false;
@@ -691,7 +955,6 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
             SetCursor(LoadCursor(NULL, IDC_ARROW));
             InvalidateRect(hWnd, NULL, FALSE);
         } else if (g_pendingSingleSelect && g_dragSrc >= 0) {
-            // User clicked an already selected page but didn't drag it: clear other selections
             app.SelectPageSingle(g_dragSrc);
             app.GoToPage(g_dragSrc + 1);
             g_pendingSingleSelect = false;
@@ -702,11 +965,18 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_RBUTTONDOWN: {
+        SetFocus(hWnd);
         int x = LOWORD(lParam);
         int y = HIWORD(lParam);
-        int clickedY = y + g_scrollY;
-        int clickedIdx = clickedY / ITEM_HEIGHT;
-        int totalPages = app.GetPageCount();
+        RECT rcClient;
+        GetClientRect(hWnd, &rcClient);
+        int clientW = rcClient.right - rcClient.left;
+
+        std::vector<SidebarItemLayout> items;
+        int totalH = 0;
+        ComputeSidebarLayout(app, clientW, items, totalH);
+        int clickedIdx = HitTestSidebarPage(items, y + g_scrollY);
+        int totalPages = (int)items.size();
 
         if (clickedIdx >= 0 && clickedIdx < totalPages) {
             if (!app.IsPageSelected(clickedIdx)) {
@@ -724,6 +994,13 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                 (L"Move " + std::to_wstring(selCount) + L" pages down") :
                 L"Move down";
 
+            AppendMenuW(hMenu, MF_STRING, 1011, L"Rotate Right");
+            AppendMenuW(hMenu, MF_STRING, 1012, L"Rotate Left");
+            AppendMenuW(hMenu, MF_STRING, 1003, L"Delete");
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(hMenu, MF_STRING, 1013, L"Copy Page(s)\tCtrl+C");
+            AppendMenuW(hMenu, app.HasCopiedPages() ? MF_STRING : (MF_STRING | MF_GRAYED), 1014, L"Paste Page(s)\tCtrl+V");
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(hMenu, MF_STRING, 1006, moveUpText.c_str());
             AppendMenuW(hMenu, MF_STRING, 1007, moveDownText.c_str());
             AppendMenuW(hMenu, MF_STRING, 1008, L"Move to position");
@@ -733,7 +1010,6 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
             AppendMenuW(hMenu, MF_STRING, 1010, L"Export as PDF");
             AppendMenuW(hMenu, MF_STRING, 1001, L"Export as JPG");
             AppendMenuW(hMenu, MF_STRING, 1002, L"New Page");
-            AppendMenuW(hMenu, MF_STRING, 1003, L"Delete");
 
             POINT pt = { x, y };
             ClientToScreen(hWnd, &pt);
@@ -744,7 +1020,15 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
             int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, NULL);
             DestroyMenu(hMenu);
 
-            if (cmd == 1006) {
+            if (cmd == 1011) {
+                app.RotateSelectedPages(1);
+            } else if (cmd == 1012) {
+                app.RotateSelectedPages(-1);
+            } else if (cmd == 1013) {
+                app.CopySelectedPages();
+            } else if (cmd == 1014) {
+                app.PastePages();
+            } else if (cmd == 1006) {
                 app.MoveSelectedPagesUp();
             } else if (cmd == 1007) {
                 app.MoveSelectedPagesDown();
@@ -824,63 +1108,72 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
             RECT textRc = { 10, 50, clientW - 10, 150 };
             DrawTextW(memDC, L"No PDF document available.\nPlease open a file to view the page list.", -1, &textRc, DT_CENTER | DT_WORDBREAK);
         } else {
-            int thumbX = (clientW - ITEM_WIDTH) / 2;
+            std::vector<SidebarItemLayout> items;
+            int totalH = 0;
+            ComputeSidebarLayout(app, clientW, items, totalH);
+            int activeIdx = app.GetActivePageIndex();
 
-            int firstVisible = std::max(0, (g_scrollY - 10) / ITEM_HEIGHT);
-            int lastVisible = std::min(totalPages - 1, (g_scrollY + clientH + 10) / ITEM_HEIGHT);
+            for (int i = 0; i < (int)items.size(); ++i) {
+                const auto& lay = items[i];
+                int itemTop = lay.itemTop - g_scrollY;
+                int itemBottom = itemTop + lay.slotHeight;
 
-            for (int i = firstVisible; i <= lastVisible; ++i) {
-                int itemTop = i * ITEM_HEIGHT + 10 - g_scrollY;
-                int itemBottom = itemTop + ITEM_HEIGHT - 10;
+                if (itemBottom < -20) continue;
+                if (itemTop > clientH + 20) break;
 
+                int thumbX = lay.thumbX;
+                int thumbW = lay.thumbW;
+                int thumbH = lay.thumbH;
                 bool isSelected = app.IsPageSelected(i);
+                bool isHovered = (!isSelected && i == g_hoveredPageIdx);
 
-                // Card background & selection highlight
-                RECT cardRc = { thumbX - 8, itemTop - 4, thumbX + ITEM_WIDTH + 8, itemTop + ITEM_THUMB_HEIGHT + 28 };
+                // Card background & selection/hover highlight (borderless, no outer stroke)
+                RECT cardRc = { thumbX - 8, itemTop - 4, thumbX + thumbW + 8, itemTop + thumbH + 28 };
                 if (isSelected) {
-                    COLORREF selBg = isDark ? RGB(12, 45, 72) : RGB(232, 240, 254);         // #0C2D48 ở Dark Mode
-                    COLORREF selBorder = isDark ? RGB(56, 189, 248) : RGB(26, 115, 232);    // #38BDF8 ở Dark Mode
+                    COLORREF selBg = isDark ? RGB(29, 78, 216) : RGB(219, 234, 254);         // #1D4ED8 (Dark) / #DBEAFE (Light)
                     HBRUSH hSelBg = CreateSolidBrush(selBg);
                     FillRect(memDC, &cardRc, hSelBg);
                     DeleteObject(hSelBg);
-
-                    HPEN hSelPen = CreatePen(PS_SOLID, 2, selBorder);
-                    HPEN hOldP = (HPEN)SelectObject(memDC, hSelPen);
-                    HBRUSH hNullBr = (HBRUSH)GetStockObject(NULL_BRUSH);
-                    HBRUSH hOldBr = (HBRUSH)SelectObject(memDC, hNullBr);
-                    RoundRect(memDC, cardRc.left, cardRc.top, cardRc.right, cardRc.bottom, 8, 8);
-                    SelectObject(memDC, hOldBr);
-                    SelectObject(memDC, hOldP);
-                    DeleteObject(hSelPen);
+                } else if (isHovered) {
+                    COLORREF hoverBg = isDark ? RGB(39, 39, 42) : RGB(228, 228, 231);       // #27272A (Dark) / #E4E4E7 (Light)
+                    HBRUSH hHoverBg = CreateSolidBrush(hoverBg);
+                    FillRect(memDC, &cardRc, hHoverBg);
+                    DeleteObject(hHoverBg);
                 }
 
-                // Thumbnail page background (white paper with subtle drop shadow)
-                RECT shadowRc = { thumbX + 2, itemTop + 2, thumbX + ITEM_WIDTH + 2, itemTop + ITEM_THUMB_HEIGHT + 2 };
+                // Thumbnail page background (white paper with subtle drop shadow matching true aspect ratio)
+                RECT shadowRc = { thumbX + 2, itemTop + 2, thumbX + thumbW + 2, itemTop + thumbH + 2 };
                 COLORREF shadowCol = isDark ? RGB(8, 8, 10) : RGB(220, 224, 230);
                 HBRUSH hShadow = CreateSolidBrush(shadowCol);
                 FillRect(memDC, &shadowRc, hShadow);
                 DeleteObject(hShadow);
 
-                RECT paperRc = { thumbX, itemTop, thumbX + ITEM_WIDTH, itemTop + ITEM_THUMB_HEIGHT };
+                RECT paperRc = { thumbX, itemTop, thumbX + thumbW, itemTop + thumbH };
                 HBRUSH hWhite = CreateSolidBrush(RGB(255, 255, 255));
                 FillRect(memDC, &paperRc, hWhite);
                 DeleteObject(hWhite);
 
-                // Draw thumbnail content using dedicated thumbnail cache (never touches full-size page cache)
+                // Draw thumbnail content using dedicated thumbnail cache (validate dynamic dimensions)
                 HBITMAP hThumbBmp = NULL;
                 auto it = g_thumbCache.find(i);
                 if (it != g_thumbCache.end() && it->second) {
-                    hThumbBmp = it->second;
-                } else {
+                    BITMAP bm = { 0 };
+                    if (GetObject(it->second, sizeof(BITMAP), &bm) && bm.bmWidth == thumbW && bm.bmHeight == thumbH) {
+                        hThumbBmp = it->second;
+                    } else {
+                        DeleteObject(it->second);
+                        g_thumbCache.erase(it);
+                    }
+                }
+                if (!hThumbBmp) {
                     HDC thumbMemDC = CreateCompatibleDC(hdc);
-                    hThumbBmp = CreateCompatibleBitmap(hdc, ITEM_WIDTH, ITEM_THUMB_HEIGHT);
+                    hThumbBmp = CreateCompatibleBitmap(hdc, thumbW, thumbH);
                     HBITMAP oldThumbBmp = (HBITMAP)SelectObject(thumbMemDC, hThumbBmp);
 
-                    // Initialize thumbnail with clean white background so it can never be a black box
-                    RECT cleanThumbRc = { 0, 0, ITEM_WIDTH, ITEM_THUMB_HEIGHT };
+                    RECT cleanThumbRc = { 0, 0, thumbW, thumbH };
                     FillRect(thumbMemDC, &cleanThumbRc, (HBRUSH)GetStockObject(WHITE_BRUSH));
 
-                    app.RenderThumbnailToDC(thumbMemDC, i, 0, 0, ITEM_WIDTH, ITEM_THUMB_HEIGHT);
+                    app.RenderThumbnailToDC(thumbMemDC, i, 0, 0, thumbW, thumbH);
 
                     SelectObject(thumbMemDC, oldThumbBmp);
                     DeleteDC(thumbMemDC);
@@ -890,14 +1183,13 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                 if (hThumbBmp) {
                     HDC bmpDC = CreateCompatibleDC(hdc);
                     HBITMAP oldB = (HBITMAP)SelectObject(bmpDC, hThumbBmp);
-                    BitBlt(memDC, thumbX, itemTop, ITEM_WIDTH, ITEM_THUMB_HEIGHT, bmpDC, 0, 0, SRCCOPY);
+                    BitBlt(memDC, thumbX, itemTop, thumbW, thumbH, bmpDC, 0, 0, SRCCOPY);
                     SelectObject(bmpDC, oldB);
                     DeleteDC(bmpDC);
                 }
 
-                // Page outline border
-                COLORREF borderCol = isSelected ? (isDark ? RGB(56, 189, 248) : RGB(26, 115, 232))
-                                                : (isDark ? RGB(63, 63, 70) : RGB(200, 205, 212));
+                // Page outline border (neutral paper edge, no blue selection border)
+                COLORREF borderCol = isDark ? RGB(63, 63, 70) : RGB(200, 205, 212);
                 HPEN hPaperPen = CreatePen(PS_SOLID, 1, borderCol);
                 HPEN hOldP = (HPEN)SelectObject(memDC, hPaperPen);
                 HBRUSH hNullBr = (HBRUSH)GetStockObject(NULL_BRUSH);
@@ -907,24 +1199,75 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                 SelectObject(memDC, hOldP);
                 DeleteObject(hPaperPen);
 
+                // Interactive Viewport Minimap: dim regions outside visible viewport + 2px red outline (#E11D48)
+                if (i == activeIdx) {
+                    RECT minimapRc;
+                    bool isPartial = false;
+                    if (ComputeActiveMinimapRect(app, i, lay, g_scrollY, minimapRc, isPartial)) {
+                        int mx1 = std::max(paperRc.left, minimapRc.left);
+                        int my1 = std::max(paperRc.top, minimapRc.top);
+                        int mx2 = std::min(paperRc.right, minimapRc.right);
+                        int my2 = std::min(paperRc.bottom, minimapRc.bottom);
+
+                        if (isPartial) {
+                            Gdiplus::Graphics gDim(memDC);
+                            Gdiplus::SolidBrush dimBrush(Gdiplus::Color(120, 0, 0, 0));
+                            // Top strip
+                            if (my1 > paperRc.top) {
+                                gDim.FillRectangle(&dimBrush, (INT)paperRc.left, (INT)paperRc.top,
+                                    (INT)(paperRc.right - paperRc.left), (INT)(my1 - paperRc.top));
+                            }
+                            // Bottom strip
+                            if (paperRc.bottom > my2) {
+                                gDim.FillRectangle(&dimBrush, (INT)paperRc.left, (INT)my2,
+                                    (INT)(paperRc.right - paperRc.left), (INT)(paperRc.bottom - my2));
+                            }
+                            // Left strip
+                            if (mx1 > paperRc.left && my2 > my1) {
+                                gDim.FillRectangle(&dimBrush, (INT)paperRc.left, (INT)my1,
+                                    (INT)(mx1 - paperRc.left), (INT)(my2 - my1));
+                            }
+                            // Right strip
+                            if (paperRc.right > mx2 && my2 > my1) {
+                                gDim.FillRectangle(&dimBrush, (INT)mx2, (INT)my1,
+                                    (INT)(paperRc.right - mx2), (INT)(my2 - my1));
+                            }
+                        }
+
+                        HPEN hMiniPen = CreatePen(PS_SOLID, 2, RGB(225, 29, 72)); // #E11D48
+                        HPEN hOldMiniPen = (HPEN)SelectObject(memDC, hMiniPen);
+                        HBRUSH hOldMiniBr = (HBRUSH)SelectObject(memDC, GetStockObject(NULL_BRUSH));
+                        Rectangle(memDC, mx1, my1, mx2, my2);
+                        SelectObject(memDC, hOldMiniBr);
+                        SelectObject(memDC, hOldMiniPen);
+                        DeleteObject(hMiniPen);
+                    }
+                }
+
                 // Page number text below thumbnail
                 SelectObject(memDC, isSelected ? g_hSidebarBoldFont : g_hSidebarFont);
                 COLORREF textCol;
                 if (isSelected) {
-                    textCol = isDark ? RGB(255, 255, 255) : RGB(26, 115, 232); // Trắng sáng tương phản cao trên nền #0C2D48
+                    textCol = isDark ? RGB(255, 255, 255) : RGB(30, 58, 138);
                 } else {
-                    textCol = isDark ? RGB(212, 212, 216) : RGB(60, 64, 67);   // Xám sáng #D4D4D8 cho trang chưa chọn
+                    textCol = isDark ? RGB(212, 212, 216) : RGB(60, 64, 67);
                 }
                 SetTextColor(memDC, textCol);
                 SetBkMode(memDC, TRANSPARENT);
-                RECT labelRc = { thumbX - 8, itemTop + ITEM_THUMB_HEIGHT + 5, thumbX + ITEM_WIDTH + 8, itemTop + ITEM_THUMB_HEIGHT + 25 };
+                RECT labelRc = { thumbX - 8, itemTop + thumbH + 5, thumbX + thumbW + 8, itemTop + thumbH + 25 };
                 std::wstring label = L"Page " + std::to_wstring(i + 1);
                 DrawTextW(memDC, label.c_str(), -1, &labelRc, DT_CENTER | DT_SINGLELINE);
             }
 
             // Draw drag destination insertion indicator line and floating count badge
             if (g_isDragging && g_isDragInside && g_dragDest >= 0) {
-                int lineY = g_dragDest * ITEM_HEIGHT + 10 - g_scrollY - 3;
+                int lineY = 10 - g_scrollY - 3;
+                if (g_dragDest < (int)items.size()) {
+                    lineY = items[g_dragDest].itemTop - g_scrollY - 6;
+                } else if (!items.empty()) {
+                    const auto& last = items.back();
+                    lineY = last.itemTop + last.slotHeight - g_scrollY - 4;
+                }
                 HPEN hDragPen = CreatePen(PS_SOLID, 3, RGB(26, 115, 232)); // Google / Windows primary blue
                 HPEN hOldP = (HPEN)SelectObject(memDC, hDragPen);
                 MoveToEx(memDC, 10, lineY, NULL);

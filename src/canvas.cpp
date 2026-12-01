@@ -143,6 +143,24 @@ static POINT g_drawStart = { 0, 0 };
 static POINT g_drawCurrent = { 0, 0 };
 static std::vector<POINT> g_inkPoints;
 
+// Text-aware highlight state during active drag
+static FPDF_PAGE g_dragPage = nullptr;
+static FPDF_TEXTPAGE g_dragTextPage = nullptr;
+static int g_textStartCharIdx = -1;
+static int g_textLastEndCharIdx = -1;
+static std::vector<FS_RECTF> g_liveTextRects;
+
+static void CleanupDragTextPage() {
+    if (g_dragTextPage || g_dragPage) {
+        PDFApp::Instance().ClosePageForInteraction(g_dragPage, g_dragTextPage);
+        g_dragPage = nullptr;
+        g_dragTextPage = nullptr;
+    }
+    g_textStartCharIdx = -1;
+    g_textLastEndCharIdx = -1;
+    g_liveTextRects.clear();
+}
+
 // Pan state
 static bool g_isPanning = false;
 static POINT g_panStart = { 0, 0 };
@@ -377,6 +395,11 @@ void ContinuousCanvas::ApplyZoomWithAnchor(HWND hCanvas, float oldZoom, float ne
     InvalidateRect(hCanvas, NULL, FALSE);
     UpdateWindow(hCanvas);
 
+    HWND hSidebar = app.GetSidebarWindow();
+    if (hSidebar && app.IsSidebarVisible()) {
+        InvalidateRect(hSidebar, NULL, FALSE);
+    }
+
     if (!app.IsZooming()) {
         SetTimer(hCanvas, TIMER_ID_IDLE_TRIM, 300, NULL);
     }
@@ -388,6 +411,19 @@ int ContinuousCanvas::GetScrollY() {
 
 int ContinuousCanvas::GetScrollX() {
     return g_canvasScrollX;
+}
+
+void ContinuousCanvas::GetViewportInfo(HWND hCanvas, int& scrollX, int& scrollY, int& clientW, int& clientH) {
+    scrollX = g_canvasScrollX;
+    scrollY = g_canvasScrollY;
+    clientW = 0;
+    clientH = 0;
+    if (hCanvas && IsWindow(hCanvas)) {
+        RECT rc;
+        GetClientRect(hCanvas, &rc);
+        clientW = rc.right - rc.left;
+        clientH = rc.bottom - rc.top;
+    }
 }
 
 void ContinuousCanvas::SetScroll(HWND hCanvas, int scrollX, int scrollY) {
@@ -411,6 +447,11 @@ void ContinuousCanvas::SetScroll(HWND hCanvas, int scrollX, int scrollY) {
 
     if (clientH > 0) {
         app.UpdateActivePageFromScroll(g_canvasScrollY, clientH);
+    }
+
+    HWND hSidebar = app.GetSidebarWindow();
+    if (hSidebar && app.IsSidebarVisible()) {
+        InvalidateRect(hSidebar, NULL, FALSE);
     }
 
     InvalidateRect(hCanvas, NULL, FALSE);
@@ -441,6 +482,13 @@ static void ScrollCanvasTo(HWND hWnd, int newX, int newY) {
     SetTimer(hWnd, TIMER_ID_SYNC_ACTIVE_PAGE, 100, NULL);
     KillTimer(hWnd, TIMER_ID_PRELOAD_DEBOUNCE); // Cancel obsolete preloads during rapid motion
     KillTimer(hWnd, TIMER_ID_IDLE_TRIM);        // Postpone idle memory trimming during active motion
+
+    // Update sidebar minimap indicator in real time while scrolling
+    PDFApp& app = PDFApp::Instance();
+    HWND hSidebar = app.GetSidebarWindow();
+    if (hSidebar && app.IsSidebarVisible()) {
+        InvalidateRect(hSidebar, NULL, FALSE);
+    }
 
     // Direct2D GPU Viewport update
     InvalidateRect(hWnd, NULL, FALSE);
@@ -1011,12 +1059,29 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
         } else if (tool == TOOL_HIGHLIGHT || tool == TOOL_PEN) {
             int pageIdx = HitTestPage(app.GetPages(), clientW, x, docY);
             if (pageIdx >= 0) {
+                CleanupDragTextPage();
                 g_isDrawing = true;
                 g_activeDrawPage = pageIdx;
                 g_drawStart = { docX, docY };
                 g_drawCurrent = { docX, docY };
                 g_inkPoints.clear();
                 g_inkPoints.push_back({ docX, docY });
+
+                if (tool == TOOL_HIGHLIGHT && !app.IsHighlightEverywhere()) {
+                    const auto& pages = app.GetPages();
+                    if (pageIdx < (int)pages.size()) {
+                        const PageInfo& p = pages[pageIdx];
+                        int maxDisplayW = app.GetMaxDisplayWidth();
+                        int pageX = GetPageDisplayX(clientW, p.displayW, maxDisplayW);
+                        int relX = x - pageX;
+                        int relY = docY - p.layoutTop;
+                        if (app.LoadPageForInteraction(pageIdx, g_dragPage, g_dragTextPage)) {
+                            app.ComputeTextHighlightRects(g_dragPage, g_dragTextPage, pageIdx,
+                                relX, relY, relX, relY, p.displayW, p.displayH,
+                                g_textStartCharIdx, g_textLastEndCharIdx, g_liveTextRects);
+                        }
+                    }
+                }
                 SetCapture(hWnd);
             }
         } else if (tool == TOOL_ERASER) {
@@ -1034,7 +1099,13 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             ToolMode tool = app.GetTool();
             if (tool == TOOL_PAN) {
                 SetCursor(LoadCursor(NULL, IDC_HAND));
-            } else if (tool == TOOL_HIGHLIGHT || tool == TOOL_PEN) {
+            } else if (tool == TOOL_HIGHLIGHT) {
+                if (!app.IsHighlightEverywhere()) {
+                    SetCursor(LoadCursor(NULL, IDC_IBEAM));
+                } else {
+                    SetCursor(LoadCursor(NULL, IDC_CROSS));
+                }
+            } else if (tool == TOOL_PEN) {
                 SetCursor(LoadCursor(NULL, IDC_CROSS));
             } else if (tool == TOOL_ERASER) {
                 if (!g_hEraserCursor) g_hEraserCursor = CreateEraserCursor(8);
@@ -1075,14 +1146,56 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             int docX = x + g_canvasScrollX;
             int docY = y + g_canvasScrollY;
             g_drawCurrent = { docX, docY };
-            if (app.GetTool() == TOOL_PEN) {
+            ToolMode tool = app.GetTool();
+            if (tool == TOOL_PEN) {
                 g_inkPoints.push_back({ docX, docY });
+            } else if (tool == TOOL_HIGHLIGHT) {
+                if (!app.IsHighlightEverywhere()) {
+                    RECT rc;
+                    GetClientRect(hWnd, &rc);
+                    int clientW = rc.right - rc.left;
+                    const auto& pages = app.GetPages();
+                    if (g_activeDrawPage < (int)pages.size() && g_dragPage && g_dragTextPage) {
+                        const PageInfo& p = pages[g_activeDrawPage];
+                        int maxDisplayW = app.GetMaxDisplayWidth();
+                        int pageX = GetPageDisplayX(clientW, p.displayW, maxDisplayW);
+                        int docPageX = pageX + g_canvasScrollX;
+                        int startRelX = g_drawStart.x - docPageX;
+                        int startRelY = g_drawStart.y - p.layoutTop;
+                        int curRelX = docX - docPageX;
+                        int curRelY = docY - p.layoutTop;
+                        app.ComputeTextHighlightRects(g_dragPage, g_dragTextPage, g_activeDrawPage,
+                            startRelX, startRelY, curRelX, curRelY, p.displayW, p.displayH,
+                            g_textStartCharIdx, g_textLastEndCharIdx, g_liveTextRects);
+                    }
+                } else if (app.IsFreeFormHighlight()) {
+                    if (g_inkPoints.empty()) {
+                        g_inkPoints.push_back({ docX, docY });
+                    } else {
+                        int dx = docX - g_inkPoints.back().x;
+                        int dy = docY - g_inkPoints.back().y;
+                        if (dx * dx + dy * dy >= 4) {
+                            g_inkPoints.push_back({ docX, docY });
+                        }
+                    }
+                }
             }
             InvalidateRect(hWnd, NULL, FALSE);
             return 0;
         }
 
         return 0;
+    }
+
+    case WM_CAPTURECHANGED: {
+        if (g_isDrawing && (HWND)lParam != hWnd) {
+            g_isDrawing = false;
+            g_activeDrawPage = -1;
+            g_inkPoints.clear();
+            CleanupDragTextPage();
+            InvalidateRect(hWnd, NULL, FALSE);
+        }
+        break;
     }
 
     case WM_LBUTTONUP: {
@@ -1105,12 +1218,12 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         if (g_isDrawing && g_activeDrawPage >= 0) {
-            ReleaseCapture();
             g_isDrawing = false;
             int drawPage = g_activeDrawPage;
             g_activeDrawPage = -1;
             std::vector<POINT> inkCopy = g_inkPoints;
             g_inkPoints.clear();
+            ReleaseCapture();
 
             RECT rc;
             GetClientRect(hWnd, &rc);
@@ -1126,26 +1239,61 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
 
                 ToolMode tool = app.GetTool();
                 if (tool == TOOL_HIGHLIGHT) {
-                    // Coordinates in pixels relative to page top-left
-                    float relX1 = (float)(std::min(g_drawStart.x, g_drawCurrent.x) - docPageX);
-                    float relY1 = (float)(std::min(g_drawStart.y, g_drawCurrent.y) - pageY);
-                    float relX2 = (float)(std::max(g_drawStart.x, g_drawCurrent.x) - docPageX);
-                    float relY2 = (float)(std::max(g_drawStart.y, g_drawCurrent.y) - pageY);
+                    if (!app.IsHighlightEverywhere()) {
+                        // Text-aware highlighting via PDFium fpdf_text.h
+                        int startRelX = g_drawStart.x - docPageX;
+                        int startRelY = g_drawStart.y - pageY;
+                        int curRelX = g_drawCurrent.x - docPageX;
+                        int curRelY = g_drawCurrent.y - pageY;
+                        if (g_dragPage && g_dragTextPage) {
+                            app.ComputeTextHighlightRects(g_dragPage, g_dragTextPage, drawPage,
+                                startRelX, startRelY, curRelX, curRelY, p.displayW, p.displayH,
+                                g_textStartCharIdx, g_textLastEndCharIdx, g_liveTextRects);
+                        }
+                        int dragDx = std::abs(g_drawCurrent.x - g_drawStart.x);
+                        int dragDy = std::abs(g_drawCurrent.y - g_drawStart.y);
+                        bool hasSpan = (dragDx > 2 || dragDy > 2 || (g_textStartCharIdx >= 0 && g_textLastEndCharIdx >= 0 && g_textStartCharIdx != g_textLastEndCharIdx));
+                        if (hasSpan && !g_liveTextRects.empty()) {
+                            app.ApplyHighlightRects(drawPage, g_liveTextRects);
+                        }
+                    } else if (app.IsFreeFormHighlight()) {
+                        // Free-form lasso closed polygon highlight
+                        if (inkCopy.size() >= 3) {
+                            LONG minX = inkCopy[0].x, maxX = inkCopy[0].x;
+                            LONG minY = inkCopy[0].y, maxY = inkCopy[0].y;
+                            for (const auto& pt : inkCopy) {
+                                minX = std::min(minX, pt.x); maxX = std::max(maxX, pt.x);
+                                minY = std::min(minY, pt.y); maxY = std::max(maxY, pt.y);
+                            }
+                            if (maxX - minX > 3 && maxY - minY > 3) {
+                                std::vector<POINT> screenPts;
+                                screenPts.reserve(inkCopy.size());
+                                for (const auto& pt : inkCopy) {
+                                    screenPts.push_back({ pt.x - g_canvasScrollX, pt.y });
+                                }
+                                app.ApplyFreeFormHighlight(drawPage, screenPts, pageX, pageY, p.displayW, p.displayH);
+                            }
+                        }
+                    } else {
+                        // Standard Highlight Everywhere rectangle overlay
+                        float relX1 = (float)(std::min(g_drawStart.x, g_drawCurrent.x) - docPageX);
+                        float relY1 = (float)(std::min(g_drawStart.y, g_drawCurrent.y) - pageY);
+                        float relX2 = (float)(std::max(g_drawStart.x, g_drawCurrent.x) - docPageX);
+                        float relY2 = (float)(std::max(g_drawStart.y, g_drawCurrent.y) - pageY);
 
-                    // Clamp to page
-                    relX1 = std::max(0.0f, std::min((float)p.displayW, relX1));
-                    relY1 = std::max(0.0f, std::min((float)p.displayH, relY1));
-                    relX2 = std::max(0.0f, std::min((float)p.displayW, relX2));
-                    relY2 = std::max(0.0f, std::min((float)p.displayH, relY2));
+                        relX1 = std::max(0.0f, std::min((float)p.displayW, relX1));
+                        relY1 = std::max(0.0f, std::min((float)p.displayH, relY1));
+                        relX2 = std::max(0.0f, std::min((float)p.displayW, relX2));
+                        relY2 = std::max(0.0f, std::min((float)p.displayH, relY2));
 
-                    if (relX2 - relX1 > 3 && relY2 - relY1 > 3) {
-                        // Map pixels to PDF points (origin is bottom-left in PDF)
-                        float pdfX1 = (float)(relX1 * (p.widthPt / p.displayW));
-                        float pdfX2 = (float)(relX2 * (p.widthPt / p.displayW));
-                        float pdfY1 = (float)((p.displayH - relY2) * (p.heightPt / p.displayH));
-                        float pdfY2 = (float)((p.displayH - relY1) * (p.heightPt / p.displayH));
+                        if (relX2 - relX1 > 3 && relY2 - relY1 > 3) {
+                            float pdfX1 = (float)(relX1 * (p.widthPt / p.displayW));
+                            float pdfX2 = (float)(relX2 * (p.widthPt / p.displayW));
+                            float pdfY1 = (float)((p.displayH - relY2) * (p.heightPt / p.displayH));
+                            float pdfY2 = (float)((p.displayH - relY1) * (p.heightPt / p.displayH));
 
-                        app.ApplyHighlight(drawPage, pdfX1, pdfY1, pdfX2, pdfY2);
+                            app.ApplyHighlight(drawPage, pdfX1, pdfY1, pdfX2, pdfY2);
+                        }
                     }
                 } else if (tool == TOOL_PEN && inkCopy.size() > 1) {
                     // Convert doc coords to screen coords relative to page
@@ -1158,6 +1306,8 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                 }
             }
 
+            CleanupDragTextPage();
+            InvalidateRect(hWnd, NULL, FALSE);
             SetTimer(hWnd, TIMER_ID_IDLE_TRIM, 300, NULL);
             return 0;
         }
@@ -1280,14 +1430,47 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                         g_pSolidBrush->SetColor(D2D1::ColorF(D2D1::ColorF::White));
                         g_pRenderTarget->FillRectangle(paperRc, g_pSolidBrush);
 
-                        // Direct2D GPU Texture Upload & Bilinear Scaling
-                        ID2D1Bitmap* pPageBmp = app.GetPageD2DBitmap(g_pRenderTarget, (int)i, p.displayW, p.displayH);
-                        if (pPageBmp) {
-                            g_pRenderTarget->DrawBitmap(pPageBmp, paperRc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        // Direct2D GPU Texture Upload & High-Zoom Viewport-Clipped Matrix Rendering (> 150%)
+                        bool renderedHighZoom = false;
+                        if (app.GetZoom() > 1.5f && !app.IsZooming()) {
+                            int visLeft = std::max(0, pageX);
+                            int visTop = std::max(0, itemTop);
+                            int visRight = std::min(clientW, pageX + p.displayW);
+                            int visBottom = std::min(clientH, itemTop + p.displayH);
+                            if (visRight > visLeft && visBottom > visTop) {
+                                int reqX = visLeft - pageX;
+                                int reqY = visTop - itemTop;
+                                int reqW = visRight - visLeft;
+                                int reqH = visBottom - visTop;
+                                int tileX = 0, tileY = 0, tileW = 0, tileH = 0;
+                                ID2D1Bitmap* pTileBmp = app.GetPageD2DTile(g_pRenderTarget, (int)i, p.displayW, p.displayH,
+                                    reqX, reqY, reqW, reqH, tileX, tileY, tileW, tileH);
+                                if (pTileBmp && tileW > 0 && tileH > 0) {
+                                    D2D1_RECT_F destRect = D2D1::RectF((float)visLeft, (float)visTop, (float)visRight, (float)visBottom);
+                                    D2D1_RECT_F srcRect = D2D1::RectF(
+                                        (float)(reqX - tileX),
+                                        (float)(reqY - tileY),
+                                        (float)(reqX - tileX + reqW),
+                                        (float)(reqY - tileY + reqH)
+                                    );
+                                    g_pRenderTarget->DrawBitmap(pTileBmp, destRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, srcRect);
+                                    renderedHighZoom = true;
+                                }
+                            } else {
+                                renderedHighZoom = true;
+                            }
+                        }
+                        if (!renderedHighZoom) {
+                            ID2D1Bitmap* pPageBmp = app.GetPageD2DBitmap(g_pRenderTarget, (int)i, p.displayW, p.displayH);
+                            if (pPageBmp) {
+                                g_pRenderTarget->DrawBitmap(pPageBmp, paperRc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                            }
                         }
 
-                        // Layer 2: Annotations via GPU shaders
+                        // Layer 2: Annotations via GPU shaders (clipped cleanly inside paper bounds)
+                        g_pRenderTarget->PushAxisAlignedClip(paperRc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         app.RenderAnnotationsToD2D(g_pRenderTarget, (int)i, (float)pageX, (float)itemTop, (float)p.displayW, (float)p.displayH);
+                        g_pRenderTarget->PopAxisAlignedClip();
 
                         // Page outline border
                         D2D1_COLOR_F borderCol = isDark ? 
@@ -1308,13 +1491,8 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                         }
                     }
 
-                    // Live Highlight Preview
+                    // Live Highlight Preview (Text-Aware / Free-Form Lasso / Overlay Rect)
                     if (g_isDrawing && app.GetTool() == TOOL_HIGHLIGHT && g_activeDrawPage >= 0) {
-                        float rLeft = (float)(std::min(g_drawStart.x, g_drawCurrent.x) - g_canvasScrollX);
-                        float rTop = (float)(std::min(g_drawStart.y, g_drawCurrent.y) - g_canvasScrollY);
-                        float rRight = (float)(std::max(g_drawStart.x, g_drawCurrent.x) - g_canvasScrollX);
-                        float rBottom = (float)(std::max(g_drawStart.y, g_drawCurrent.y) - g_canvasScrollY);
-
                         ToolConfig cfg = app.GetHighlightConfig();
                         D2D1_COLOR_F hlCol = D2D1::ColorF(
                             GetRValue(cfg.color) / 255.0f,
@@ -1323,7 +1501,65 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                             cfg.opacity
                         );
                         g_pSolidBrush->SetColor(hlCol);
-                        g_pRenderTarget->FillRectangle(D2D1::RectF(rLeft, rTop, rRight, rBottom), g_pSolidBrush);
+
+                        if (!app.IsHighlightEverywhere()) {
+                            if (g_activeDrawPage < (int)pages.size() && !g_liveTextRects.empty()) {
+                                const PageInfo& dp = pages[g_activeDrawPage];
+                                int dPageX = GetPageDisplayX(clientW, dp.displayW, maxDisplayW);
+                                int dPageY = dp.layoutTop - g_canvasScrollY;
+                                float sx = (float)dp.displayW / (float)std::max(1.0, dp.widthPt);
+                                float sy = (float)dp.displayH / (float)std::max(1.0, dp.heightPt);
+                                for (const auto& r : g_liveTextRects) {
+                                    float rx1 = dPageX + r.left * sx;
+                                    float rx2 = dPageX + r.right * sx;
+                                    float ryTop = dPageY + (float)(dp.heightPt - r.top) * sy;
+                                    float ryBot = dPageY + (float)(dp.heightPt - r.bottom) * sy;
+                                    g_pRenderTarget->FillRectangle(D2D1::RectF(
+                                        std::min(rx1, rx2), std::min(ryTop, ryBot),
+                                        std::max(rx1, rx2), std::max(ryTop, ryBot)), g_pSolidBrush);
+                                }
+                            }
+                        } else if (app.IsFreeFormHighlight()) {
+                            if (g_inkPoints.size() >= 2) {
+                                ID2D1PathGeometry* pLassoGeo = nullptr;
+                                if (SUCCEEDED(g_pD2DFactory->CreatePathGeometry(&pLassoGeo)) && pLassoGeo) {
+                                    ID2D1GeometrySink* pSink = nullptr;
+                                    if (SUCCEEDED(pLassoGeo->Open(&pSink)) && pSink) {
+                                        pSink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                                        pSink->BeginFigure(D2D1::Point2F(
+                                            (float)(g_inkPoints[0].x - g_canvasScrollX),
+                                            (float)(g_inkPoints[0].y - g_canvasScrollY)
+                                        ), D2D1_FIGURE_BEGIN_FILLED);
+                                        for (size_t k = 1; k < g_inkPoints.size(); ++k) {
+                                            pSink->AddLine(D2D1::Point2F(
+                                                (float)(g_inkPoints[k].x - g_canvasScrollX),
+                                                (float)(g_inkPoints[k].y - g_canvasScrollY)
+                                            ));
+                                        }
+                                        pSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                                        pSink->Close();
+                                        pSink->Release();
+                                    }
+                                    g_pRenderTarget->FillGeometry(pLassoGeo, g_pSolidBrush);
+                                    // Crisp closing lasso outline preview
+                                    D2D1_COLOR_F edgeCol = D2D1::ColorF(
+                                        GetRValue(cfg.color) / 255.0f,
+                                        GetGValue(cfg.color) / 255.0f,
+                                        GetBValue(cfg.color) / 255.0f,
+                                        std::min(1.0f, cfg.opacity + 0.35f)
+                                    );
+                                    g_pSolidBrush->SetColor(edgeCol);
+                                    g_pRenderTarget->DrawGeometry(pLassoGeo, g_pSolidBrush, 1.5f, g_pDashStrokeStyle);
+                                    pLassoGeo->Release();
+                                }
+                            }
+                        } else {
+                            float rLeft = (float)(std::min(g_drawStart.x, g_drawCurrent.x) - g_canvasScrollX);
+                            float rTop = (float)(std::min(g_drawStart.y, g_drawCurrent.y) - g_canvasScrollY);
+                            float rRight = (float)(std::max(g_drawStart.x, g_drawCurrent.x) - g_canvasScrollX);
+                            float rBottom = (float)(std::max(g_drawStart.y, g_drawCurrent.y) - g_canvasScrollY);
+                            g_pRenderTarget->FillRectangle(D2D1::RectF(rLeft, rTop, rRight, rBottom), g_pSolidBrush);
+                        }
                     }
 
                     // Live Ink Preview
@@ -1392,6 +1628,7 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
     }
 
     case WM_DESTROY: {
+        CleanupDragTextPage();
         KillTimer(hWnd, TIMER_ID_IDLE_TRIM);
         KillTimer(hWnd, ZOOM_RENDER_TIMER);
         KillTimer(hWnd, TIMER_ID_SYNC_ACTIVE_PAGE);

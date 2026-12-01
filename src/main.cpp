@@ -70,6 +70,14 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_SIZE: {
         LayoutChildren(hWnd);
+        if (wParam != SIZE_MINIMIZED) {
+            PDFApp::Instance().RepositionGhostPopup();
+        }
+        return 0;
+    }
+
+    case WM_MOVE: {
+        PDFApp::Instance().RepositionGhostPopup();
         return 0;
     }
 
@@ -198,7 +206,10 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_ACTIVATE: {
         if (LOWORD(wParam) == WA_INACTIVE) {
-            PDFApp::Instance().DismissGhostPopup();
+            HWND hOther = (HWND)lParam;
+            if (!PDFApp::Instance().IsGhostPopupWindow(hOther)) {
+                PDFApp::Instance().DismissGhostPopup();
+            }
         }
         break;
     }

@@ -17,6 +17,8 @@ static HWND g_hLblSize = NULL;
 static HWND g_hLblOpacity = NULL;
 static HWND g_hEditHex = NULL;
 static HWND g_hBtnCustomColor = NULL;
+static HWND g_hChkEverywhere = NULL;
+static HWND g_hChkFreeForm = NULL;
 static HFONT g_hFontNormal = NULL;
 static HFONT g_hFontBold = NULL;
 static bool g_isUpdatingHex = false;
@@ -186,6 +188,8 @@ static LRESULT CALLBACK ToolPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
         SetWindowTheme(g_hEditHex, isDark ? L"DarkMode_Explorer" : L"Explorer", NULL);
 
         if (g_currentTool == TOOL_PEN) {
+            g_hChkEverywhere = NULL;
+            g_hChkFreeForm = NULL;
             // Draw tool: Size Label & Slider
             g_hLblSize = CreateWindowExW(0, L"STATIC", L"Stroke Size:", WS_CHILD | WS_VISIBLE,
                 16, 128, 218, 16, hWnd, NULL, hInst, NULL);
@@ -212,7 +216,7 @@ static LRESULT CALLBACK ToolPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
             SendMessageW(g_hTrackOpacity, TBM_SETPOS, TRUE, (LPARAM)opPercent);
             SetWindowTheme(g_hTrackOpacity, isDark ? L"DarkMode_Explorer" : L"Explorer", NULL);
         } else {
-            // Highlight tool: Omit stroke size! Only Opacity Slider
+            // Highlight tool: Omit stroke size! Only Opacity Slider + persistent mode checkboxes
             g_hLblSize = NULL;
             g_hTrackSize = NULL;
 
@@ -228,6 +232,19 @@ static LRESULT CALLBACK ToolPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
             opPercent = std::clamp(opPercent, 10, 100);
             SendMessageW(g_hTrackOpacity, TBM_SETPOS, TRUE, (LPARAM)opPercent);
             SetWindowTheme(g_hTrackOpacity, isDark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+
+            g_hChkEverywhere = CreateWindowW(L"BUTTON", L"Highlight everywhere",
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                16, 266, 218, 22, hWnd, (HMENU)105, hInst, NULL);
+            SendMessageW(g_hChkEverywhere, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+
+            g_hChkFreeForm = CreateWindowW(L"BUTTON", L"Free-form highlight",
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                16, 291, 218, 22, hWnd, (HMENU)106, hInst, NULL);
+            SendMessageW(g_hChkFreeForm, WM_SETFONT, (WPARAM)g_hFontNormal, TRUE);
+
+            bool everywhere = PDFApp::Instance().IsHighlightEverywhere();
+            EnableWindow(g_hChkFreeForm, everywhere ? TRUE : FALSE);
         }
 
         UpdateLabels(hWnd);
@@ -236,6 +253,28 @@ static LRESULT CALLBACK ToolPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
 
     case WM_COMMAND: {
         int id = LOWORD(wParam);
+        if (id == 105) {
+            bool nextVal = !PDFApp::Instance().IsHighlightEverywhere();
+            PDFApp::Instance().SetHighlightEverywhere(nextVal);
+            if (g_hChkFreeForm && IsWindow(g_hChkFreeForm)) {
+                EnableWindow(g_hChkFreeForm, nextVal ? TRUE : FALSE);
+                InvalidateRect(g_hChkFreeForm, NULL, FALSE);
+            }
+            if (g_hChkEverywhere && IsWindow(g_hChkEverywhere)) {
+                InvalidateRect(g_hChkEverywhere, NULL, FALSE);
+            }
+            return 0;
+        }
+        if (id == 106) {
+            if (PDFApp::Instance().IsHighlightEverywhere()) {
+                bool nextVal = !PDFApp::Instance().IsFreeFormHighlight();
+                PDFApp::Instance().SetFreeFormHighlight(nextVal);
+                if (g_hChkFreeForm && IsWindow(g_hChkFreeForm)) {
+                    InvalidateRect(g_hChkFreeForm, NULL, FALSE);
+                }
+            }
+            return 0;
+        }
         if (id == 104) {
             // 🎨 Custom Color button clicked -> Open CustomColorPickerDialog
             COLORREF chosen = g_currentConfig.color;
@@ -328,15 +367,86 @@ static LRESULT CALLBACK ToolPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
 
     case WM_DRAWITEM: {
         LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lParam;
-        if (!dis || dis->CtlID != 104) break;
+        if (!dis) break;
 
         HDC hdc = dis->hDC;
         RECT rc = dis->rcItem;
-        bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
         bool isDark = PDFApp::Instance().IsDarkMode();
+        COLORREF popBg = isDark ? RGB(24, 24, 27) : RGB(255, 255, 255);
+
+        if (dis->CtlID == 105 || dis->CtlID == 106) {
+            HBRUSH hPopBg = CreateSolidBrush(popBg);
+            FillRect(hdc, &rc, hPopBg);
+            DeleteObject(hPopBg);
+
+            bool isDisabled = (dis->itemState & ODS_DISABLED) != 0;
+            bool isChecked = (dis->CtlID == 105)
+                ? PDFApp::Instance().IsHighlightEverywhere()
+                : PDFApp::Instance().IsFreeFormHighlight();
+
+            int boxSize = 14;
+            int boxX = rc.left + 2;
+            int boxY = rc.top + ((rc.bottom - rc.top) - boxSize) / 2;
+
+            COLORREF boxFill, boxBorder, textCol, checkCol;
+            if (isDisabled) {
+                boxFill = isDark ? RGB(32, 32, 36) : RGB(241, 245, 249);
+                boxBorder = isDark ? RGB(63, 63, 70) : RGB(203, 213, 225);
+                textCol = isDark ? RGB(105, 105, 114) : RGB(148, 163, 184);
+                checkCol = isDark ? RGB(105, 105, 114) : RGB(148, 163, 184);
+            } else if (isChecked) {
+                boxFill = RGB(37, 99, 235);
+                boxBorder = RGB(37, 99, 235);
+                textCol = isDark ? RGB(244, 244, 245) : RGB(30, 41, 59);
+                checkCol = RGB(255, 255, 255);
+            } else {
+                boxFill = isDark ? RGB(39, 39, 42) : RGB(255, 255, 255);
+                boxBorder = isDark ? RGB(82, 82, 91) : RGB(148, 163, 184);
+                textCol = isDark ? RGB(244, 244, 245) : RGB(30, 41, 59);
+                checkCol = RGB(255, 255, 255);
+            }
+
+            HBRUSH hBoxBr = CreateSolidBrush(boxFill);
+            HPEN hBoxPen = CreatePen(PS_SOLID, 1, boxBorder);
+            HBRUSH hOldBr = (HBRUSH)SelectObject(hdc, hBoxBr);
+            HPEN hOldPen = (HPEN)SelectObject(hdc, hBoxPen);
+            RoundRect(hdc, boxX, boxY, boxX + boxSize, boxY + boxSize, 3, 3);
+            SelectObject(hdc, hOldBr);
+            SelectObject(hdc, hOldPen);
+            DeleteObject(hBoxBr);
+            DeleteObject(hBoxPen);
+
+            if (isChecked) {
+                Gdiplus::Graphics g(hdc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                Gdiplus::Pen chkPen(Gdiplus::Color(255, GetRValue(checkCol), GetGValue(checkCol), GetBValue(checkCol)), 1.8f);
+                chkPen.SetStartCap(Gdiplus::LineCapRound);
+                chkPen.SetEndCap(Gdiplus::LineCapRound);
+                chkPen.SetLineJoin(Gdiplus::LineJoinRound);
+                Gdiplus::PointF pts[3] = {
+                    Gdiplus::PointF((float)(boxX + 3.0f), (float)(boxY + 7.2f)),
+                    Gdiplus::PointF((float)(boxX + 5.8f), (float)(boxY + 10.2f)),
+                    Gdiplus::PointF((float)(boxX + 11.0f), (float)(boxY + 4.0f))
+                };
+                g.DrawLines(&chkPen, pts, 3);
+            }
+
+            WCHAR text[64] = { 0 };
+            GetWindowTextW(dis->hwndItem, text, 64);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, textCol);
+            HFONT hOldFont = (HFONT)SelectObject(hdc, g_hFontNormal);
+            RECT rcText = { boxX + boxSize + 8, rc.top, rc.right, rc.bottom };
+            DrawTextW(hdc, text, -1, &rcText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, hOldFont);
+            return TRUE;
+        }
+
+        if (dis->CtlID != 104) break;
+
+        bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
 
         // Fill background with popup bg (#18181b / #ffffff) first to prevent corner artifacts
-        COLORREF popBg = isDark ? RGB(24, 24, 27) : RGB(255, 255, 255);
         HBRUSH hPopBg = CreateSolidBrush(popBg);
         FillRect(hdc, &rc, hPopBg);
         DeleteObject(hPopBg);
@@ -579,6 +689,8 @@ static LRESULT CALLBACK ToolPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LP
     case WM_DESTROY: {
         if (g_hFontNormal) { DeleteObject(g_hFontNormal); g_hFontNormal = NULL; }
         if (g_hFontBold) { DeleteObject(g_hFontBold); g_hFontBold = NULL; }
+        g_hChkEverywhere = NULL;
+        g_hChkFreeForm = NULL;
         g_hPopup = NULL;
         return 0;
     }
@@ -615,7 +727,7 @@ void ToolSettingsPopup::Show(HWND hWndParent, ToolMode tool, int anchorX, int an
     }
 
     int width = 250;
-    int height = (tool == TOOL_HIGHLIGHT) ? 275 : 295;
+    int height = (tool == TOOL_HIGHLIGHT) ? 324 : 295;
 
     HMONITOR hMon = MonitorFromPoint({ anchorX, anchorY }, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(MONITORINFO) };

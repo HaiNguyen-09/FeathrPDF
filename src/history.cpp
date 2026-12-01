@@ -128,6 +128,10 @@ void SessionHistory::Load() {
                 std::string val = StripQuotes(line.substr(eqPos + 1));
                 if (_stricmp(key.c_str(), "DarkMode") == 0) {
                     m_isDarkMode = (val == "1" || _stricmp(val.c_str(), "true") == 0);
+                } else if (_stricmp(key.c_str(), "HighlightEverywhere") == 0) {
+                    m_highlightEverywhere = (val == "1" || _stricmp(val.c_str(), "true") == 0);
+                } else if (_stricmp(key.c_str(), "FreeFormHighlight") == 0) {
+                    m_freeFormHighlight = (val == "1" || _stricmp(val.c_str(), "true") == 0);
                 }
             }
         } else if (hasItem) {
@@ -192,7 +196,9 @@ void SessionHistory::Save() {
 
     file << "# FeathrPDF Configuration and Session History\n";
     file << "[Settings]\n";
-    file << "DarkMode = " << (m_isDarkMode ? 1 : 0) << "\n\n";
+    file << "DarkMode = " << (m_isDarkMode ? 1 : 0) << "\n";
+    file << "HighlightEverywhere = " << (m_highlightEverywhere ? 1 : 0) << "\n";
+    file << "FreeFormHighlight = " << (m_freeFormHighlight ? 1 : 0) << "\n\n";
 
     for (const auto& item : m_items) {
         if (item.filePath.empty()) continue;
@@ -234,6 +240,15 @@ void SessionHistory::SaveSession(const std::wstring& filePath, int lastPage, int
     if (GetFileAttributesW(norm.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return;
     }
+
+    // Reload latest list from disk first so multiple open windows don't overwrite each other's recent entries
+    bool keepDark = m_isDarkMode;
+    bool keepEverywhere = m_highlightEverywhere;
+    bool keepFreeForm = m_freeFormHighlight;
+    Load();
+    m_isDarkMode = keepDark;
+    m_highlightEverywhere = keepEverywhere;
+    m_freeFormHighlight = keepFreeForm;
 
     uint64_t nowSec = (uint64_t)time(nullptr);
 

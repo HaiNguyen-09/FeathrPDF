@@ -18,6 +18,7 @@
 #include "fpdf_annot.h"
 #include "fpdf_save.h"
 #include "fpdf_ppo.h"
+#include "fpdf_text.h"
 
 enum ToolMode {
     TOOL_PAN = 0,
@@ -34,7 +35,8 @@ struct ToolConfig {
 
 enum AnnotationType {
     ANNOT_HIGHLIGHT = 0,
-    ANNOT_INK
+    ANNOT_INK,
+    ANNOT_HIGHLIGHT_POLYGON
 };
 
 struct AnnotationItem {
@@ -44,6 +46,7 @@ struct AnnotationItem {
     float rectY1;
     float rectX2;
     float rectY2;
+    std::vector<FS_RECTF> rects;
     std::vector<POINTFLOAT> points;
     COLORREF color;
     float strokeWidth;
@@ -59,6 +62,13 @@ struct AnnotationItem {
         if (std::abs(strokeWidth - o.strokeWidth) > 0.01f) return false;
         if (std::abs(opacity - o.opacity) > 0.01f) return false;
         if (type == ANNOT_HIGHLIGHT) {
+            if (rects.size() != o.rects.size()) return false;
+            for (size_t i = 0; i < rects.size(); ++i) {
+                if (std::abs(rects[i].left - o.rects[i].left) > 0.01f ||
+                    std::abs(rects[i].top - o.rects[i].top) > 0.01f ||
+                    std::abs(rects[i].right - o.rects[i].right) > 0.01f ||
+                    std::abs(rects[i].bottom - o.rects[i].bottom) > 0.01f) return false;
+            }
             return std::abs(rectX1 - o.rectX1) < 0.01f &&
                    std::abs(rectY1 - o.rectY1) < 0.01f &&
                    std::abs(rectX2 - o.rectX2) < 0.01f &&
@@ -82,15 +92,22 @@ struct PageItem {
     int source_file_id;      // ID trỏ tới file gốc trong fileStore (0 = blank)
     int original_page_index; // Chỉ số trang gốc trong file PDFium (0-based)
     bool is_blank_page;      // Đánh dấu nếu là trang trắng mới chèn
+    mutable int baseRotation;// Base PDF rotation from source (-1 = unread)
+    int rotationDelta;       // Relative rotation steps: 0=0, 1=90CW, 2=180, 3=270CW
     double widthPt;          // Chiều rộng (points)
     double heightPt;         // Chiều cao (points)
     std::vector<AnnotationItem> annotations; // In-memory virtual annotations / strokes
+
+    PageItem()
+        : id(0), source_file_id(0), original_page_index(-1), is_blank_page(false),
+          baseRotation(-1), rotationDelta(0), widthPt(595.28), heightPt(841.89) {}
 
     bool operator==(const PageItem& other) const {
         return id == other.id &&
                source_file_id == other.source_file_id &&
                original_page_index == other.original_page_index &&
                is_blank_page == other.is_blank_page &&
+               rotationDelta == other.rotationDelta &&
                std::abs(widthPt - other.widthPt) < 0.01 &&
                std::abs(heightPt - other.heightPt) < 0.01 &&
                annotations == other.annotations;
@@ -98,6 +115,18 @@ struct PageItem {
     bool operator!=(const PageItem& other) const {
         return !(*this == other);
     }
+};
+
+struct CopiedPageSpec {
+    int activeIdxSnapshot;
+    int source_file_id;
+    int original_page_index;
+    bool is_blank_page;
+    int baseRotation;
+    int rotationDelta;
+    double widthPt;
+    double heightPt;
+    std::vector<AnnotationItem> annotations;
 };
 
 struct SourceDocInfo {
@@ -139,6 +168,7 @@ public:
 
     // Document operations
     bool OpenDocument(const std::wstring& filePath);
+    void OpenInNewWindowOrCurrent(const std::wstring& filePath);
     bool NewBlankDocument();
     bool SaveDocument(const std::wstring& filePath = L"");
     bool SaveDocumentAs();
@@ -159,6 +189,10 @@ public:
     bool MoveSelectedPages(int destIndex);
     bool MoveSelectedPagesUp();
     bool MoveSelectedPagesDown();
+    void RotateSelectedPages(int deltaSteps);
+    void CopySelectedPages();
+    void PastePages();
+    bool HasCopiedPages() const { return !m_copiedPageSpecs.empty(); }
     void ExportSelectedPagesToJpg();
     void ExportSelectedPagesToPdf();
 
@@ -189,6 +223,10 @@ public:
     void SetPenConfig(const ToolConfig& cfg) { m_penConfig = cfg; }
     ToolConfig GetHighlightConfig() const { return m_highlightConfig; }
     void SetHighlightConfig(const ToolConfig& cfg) { m_highlightConfig = cfg; }
+    bool IsHighlightEverywhere() const { return m_highlightEverywhere; }
+    void SetHighlightEverywhere(bool val);
+    bool IsFreeFormHighlight() const { return m_freeFormHighlight; }
+    void SetFreeFormHighlight(bool val);
     bool EraseAnnotationAt(int pageIdx, int screenX, int screenY, int pageDisplayX, int pageDisplayY, int pageDisplayW, int pageDisplayH, bool recordUndo = true);
 
     // Theme (Dark / Light mode)
@@ -227,13 +265,24 @@ public:
     // Rendering helpers (Two-Layer Composite & Direct2D Hardware Acceleration)
     void RenderPageToDC(HDC hdc, int pageIdx, int destX, int destY, int destW, int destH, bool forPrinting = false);
     void RenderThumbnailToDC(HDC hdc, int pageIdx, int destX, int destY, int destW, int destH);
-    void RenderAnnotationsToDC(HDC hdc, int pageIdx, int destX, int destY, int destW, int destH);
-    void RenderAnnotationsToGraphics(Gdiplus::Graphics& g, int pageIdx, int destW, int destH);
+    void RenderAnnotationsToDC(HDC hdc, int pageIdx, int destX, int destY, int destW, int destH, bool includeHighlights = true);
+    void RenderAnnotationsToGraphics(Gdiplus::Graphics& g, int pageIdx, int destW, int destH, bool includeHighlights = true);
     void ApplyHighlight(int pageIdx, float x1, float y1, float x2, float y2);
+    void ApplyHighlightRects(int pageIdx, const std::vector<FS_RECTF>& pdfVisualRects);
+    void ApplyFreeFormHighlight(int pageIdx, const std::vector<POINT>& screenPoints, int pageDisplayX, int pageDisplayY, int pageDisplayW, int pageDisplayH);
     void ApplyInkPath(int pageIdx, const std::vector<POINT>& screenPoints, int pageDisplayX, int pageDisplayY, int pageDisplayW, int pageDisplayH);
+
+    // Text-aware highlighting helpers (fpdf_text.h)
+    bool LoadPageForInteraction(int pageIdx, FPDF_PAGE& outPage, FPDF_TEXTPAGE& outTextPage);
+    void ClosePageForInteraction(FPDF_PAGE page, FPDF_TEXTPAGE textPage);
+    bool ComputeTextHighlightRects(FPDF_PAGE page, FPDF_TEXTPAGE textPage, int pageIdx,
+        int startRelX, int startRelY, int curRelX, int curRelY, int pageW, int pageH,
+        int& inOutStartCharIdx, int& inOutLastValidEndCharIdx, std::vector<FS_RECTF>& outVisualRects);
 
     // Direct2D GPU Hardware Acceleration
     ID2D1Bitmap* GetPageD2DBitmap(ID2D1RenderTarget* pRT, int pageIdx, int destW, int destH);
+    ID2D1Bitmap* GetPageD2DTile(ID2D1RenderTarget* pRT, int pageIdx, int fullW, int fullH,
+        int reqX, int reqY, int reqW, int reqH, int& outTileX, int& outTileY, int& outTileW, int& outTileH);
     void RenderAnnotationsToD2D(ID2D1RenderTarget* pRT, int pageIdx, float destX, float destY, float destW, float destH);
     void InvalidateD2DCache(int pageIdx = -1);
 
@@ -256,8 +305,10 @@ public:
     static void ApplyUxThemeDarkMode(HWND hWnd, bool isDark);
     static void SetWindowTitlebarTheme(HWND hWnd, bool isDark);
     void ShowAboutDialog();
-    void ShowGhostPopup(const std::wstring& message, const std::wstring& subMessage = L"", bool hasAction = false, const std::wstring& actionText = L"", std::function<void()> onAction = nullptr);
+    void ShowGhostPopup(const std::wstring& message, const std::wstring& subMessage = L"", bool hasAction = false, const std::wstring& actionText = L"", std::function<void()> onAction = nullptr, int durationMs = 5000);
+    void RepositionGhostPopup();
     void DismissGhostPopup();
+    bool IsGhostPopupWindow(HWND hWnd) const;
     void ShowExtractedPdfDialog(int pageCount, const std::wstring& filePath, const std::wstring& fileName);
     void ShowExtractedJpgSingleDialog(const std::wstring& filePath);
     void ShowExtractedJpgMultiDialog(int pageCount, const std::wstring& folderPath);
@@ -293,6 +344,8 @@ private:
     ToolMode m_tool;
     ToolConfig m_penConfig;
     ToolConfig m_highlightConfig;
+    bool m_highlightEverywhere;
+    bool m_freeFormHighlight;
     bool m_isDarkMode;
     bool m_isModified;
     bool m_sidebarVisible;
@@ -305,6 +358,10 @@ private:
     int m_maxDisplayWidth;
     bool m_isZooming;
 
+    std::vector<int> m_copiedPageIndices;
+    std::vector<CopiedPageSpec> m_copiedPageSpecs;
+    int m_pasteDocId;
+
     std::vector<AppState> m_undoStack;
     std::vector<AppState> m_redoStack;
 
@@ -315,7 +372,18 @@ private:
         int height;
         float zoom;
     };
+    struct D2DTileTexture {
+        ID2D1Bitmap* pBitmap;
+        int tileX;
+        int tileY;
+        int tileW;
+        int tileH;
+        int fullW;
+        int fullH;
+        float zoom;
+    };
     std::map<int, D2DPageTexture> m_d2dPageCache;
+    std::map<int, D2DTileTexture> m_d2dTileCache;
 
     // Two-Layer Composite Architecture Caches
     struct BasePageCache {

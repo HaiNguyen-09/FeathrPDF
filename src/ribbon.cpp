@@ -489,7 +489,7 @@ static LRESULT CALLBACK RibbonWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                 ofn.nFilterIndex = 1;
                 ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
                 if (GetOpenFileNameW(&ofn)) {
-                    app.OpenDocument(szFile);
+                    app.OpenInNewWindowOrCurrent(szFile);
                 }
             } else if (cmd == 3102) {
                 app.SaveDocument();
@@ -514,8 +514,23 @@ static LRESULT CALLBACK RibbonWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             } else if (cmd >= 3200 && cmd < 3300) {
                 int idx = cmd - 3200;
                 if (idx >= 0 && idx < (int)recents.size()) {
-                    app.OpenDocument(recents[idx].filePath);
+                    app.OpenInNewWindowOrCurrent(recents[idx].filePath);
                 }
+            }
+            break;
+        }
+
+        case IDC_RIBBON_BTN_OPEN: {
+            OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
+            WCHAR szFile[MAX_PATH] = { 0 };
+            ofn.hwndOwner = app.GetMainWindow();
+            ofn.lpstrFile = szFile;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrFilter = L"PDF Files (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0";
+            ofn.nFilterIndex = 1;
+            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+            if (GetOpenFileNameW(&ofn)) {
+                app.OpenInNewWindowOrCurrent(szFile);
             }
             break;
         }

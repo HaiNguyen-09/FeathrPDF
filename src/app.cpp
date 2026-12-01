@@ -62,6 +62,222 @@ static bool SaveDocToFileDirect(FPDF_DOCUMENT doc, const std::wstring& path) {
     return (ok != 0);
 }
 
+static void VisualPtToPdfUserSpace(FPDF_PAGE p, double ptW, double ptH, float vx, float vy, float& outX, float& outY) {
+    int vScaleW = std::max(1, (int)std::round(ptW * 100.0));
+    int vScaleH = std::max(1, (int)std::round(ptH * 100.0));
+    int devX = (int)std::round((double)vx * 100.0);
+    int devY = (int)std::round((ptH - (double)vy) * 100.0);
+    double px = vx, py = vy;
+    if (FPDF_DeviceToPage(p, 0, 0, vScaleW, vScaleH, 0, devX, devY, &px, &py)) {
+        outX = (float)px;
+        outY = (float)py;
+    } else {
+        outX = vx;
+        outY = vy;
+    }
+}
+
+static void WriteAnnotationsToPdfPage(FPDF_PAGE p, const PageItem& item) {
+    if (!p || item.annotations.empty()) {
+        if (p && item.is_blank_page) FPDFPage_GenerateContent(p);
+        return;
+    }
+    double ptW = FPDF_GetPageWidthF(p);
+    double ptH = FPDF_GetPageHeightF(p);
+    if (ptW <= 0.0) ptW = item.widthPt;
+    if (ptH <= 0.0) ptH = item.heightPt;
+
+    for (const auto& a : item.annotations) {
+        if (!a.is_active) continue;
+        int r = GetRValue(a.color);
+        int gVal = GetGValue(a.color);
+        int b = GetBValue(a.color);
+        int alpha = std::clamp((int)(a.opacity * 255.0f), 10, 255);
+
+        if (a.type == ANNOT_HIGHLIGHT) {
+            std::vector<FS_RECTF> boxList = a.rects;
+            if (boxList.empty()) {
+                boxList.push_back({ a.rectX1, a.rectY1, a.rectX2, a.rectY2 });
+            }
+            float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+            std::vector<FS_RECTF> pdfRects;
+            pdfRects.reserve(boxList.size());
+            for (const auto& rc : boxList) {
+                float vx1 = std::min(rc.left, rc.right);
+                float vx2 = std::max(rc.left, rc.right);
+                float vy1 = std::min(rc.bottom, rc.top);
+                float vy2 = std::max(rc.bottom, rc.top);
+                float px1, py1, px2, py2;
+                VisualPtToPdfUserSpace(p, ptW, ptH, vx1, vy1, px1, py1);
+                VisualPtToPdfUserSpace(p, ptW, ptH, vx2, vy2, px2, py2);
+                float rx1 = std::min(px1, px2), rx2 = std::max(px1, px2);
+                float ry1 = std::min(py1, py2), ry2 = std::max(py1, py2);
+                minX = std::min(minX, rx1); minY = std::min(minY, ry1);
+                maxX = std::max(maxX, rx2); maxY = std::max(maxY, ry2);
+                pdfRects.push_back({ rx1, ry2, rx2, ry1 });
+                FPDF_PAGEOBJECT rObj = FPDFPageObj_CreateNewRect(rx1, ry1, rx2 - rx1, ry2 - ry1);
+                if (rObj) {
+                    FPDFPageObj_SetFillColor(rObj, r, gVal, b, (int)(alpha * 0.7f));
+                    FPDFPath_SetDrawMode(rObj, FPDF_FILLMODE_ALTERNATE, 0);
+                    FPDFPage_InsertObject(p, rObj);
+                }
+            }
+            FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(p, FPDF_ANNOT_HIGHLIGHT);
+            if (annot && !pdfRects.empty()) {
+                FS_RECTF outerRect = { minX, minY, maxX, maxY };
+                FPDFAnnot_SetRect(annot, &outerRect);
+                FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, r, gVal, b, alpha);
+                for (const auto& pr : pdfRects) {
+                    FS_QUADPOINTSF quad = { pr.left, pr.top, pr.right, pr.top, pr.left, pr.bottom, pr.right, pr.bottom };
+                    FPDFAnnot_AppendAttachmentPoints(annot, &quad);
+                }
+                FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT);
+                FPDFPage_CloseAnnot(annot);
+            } else if (annot) {
+                FPDFPage_CloseAnnot(annot);
+            }
+        } else if (a.type == ANNOT_HIGHLIGHT_POLYGON && a.points.size() >= 3) {
+            float sx0, sy0;
+            VisualPtToPdfUserSpace(p, ptW, ptH, a.points[0].x, a.points[0].y, sx0, sy0);
+            FPDF_PAGEOBJECT path = FPDFPageObj_CreateNewPath(sx0, sy0);
+            if (path) {
+                for (size_t k = 1; k < a.points.size(); ++k) {
+                    float px, py;
+                    VisualPtToPdfUserSpace(p, ptW, ptH, a.points[k].x, a.points[k].y, px, py);
+                    FPDFPath_LineTo(path, px, py);
+                }
+                FPDFPath_Close(path);
+                FPDFPageObj_SetFillColor(path, r, gVal, b, alpha);
+                FPDFPath_SetDrawMode(path, FPDF_FILLMODE_WINDING, 0);
+                FPDFPage_InsertObject(p, path);
+            }
+        } else if (a.type == ANNOT_INK && a.points.size() > 1) {
+            float sx0, sy0;
+            VisualPtToPdfUserSpace(p, ptW, ptH, a.points[0].x, a.points[0].y, sx0, sy0);
+            FPDF_PAGEOBJECT path = FPDFPageObj_CreateNewPath(sx0, sy0);
+            if (path) {
+                for (size_t k = 1; k < a.points.size(); ++k) {
+                    float px, py;
+                    VisualPtToPdfUserSpace(p, ptW, ptH, a.points[k].x, a.points[k].y, px, py);
+                    FPDFPath_LineTo(path, px, py);
+                }
+                FPDFPageObj_SetStrokeColor(path, r, gVal, b, alpha);
+                FPDFPageObj_SetStrokeWidth(path, a.strokeWidth > 0 ? a.strokeWidth : 2.5f);
+                FPDFPath_SetDrawMode(path, FPDF_FILLMODE_NONE, 1);
+                FPDFPage_InsertObject(p, path);
+            }
+        }
+    }
+    FPDFPage_GenerateContent(p);
+}
+
+static void ApplyMultiplyHighlightsToPixelBuffer(BYTE* bgraBuf, int strideBytes,
+    int tileX, int tileY, int tileW, int tileH, int fullW, int fullH, const PageItem& item) {
+    if (!bgraBuf || tileW <= 0 || tileH <= 0 || fullW <= 0 || fullH <= 0) return;
+    if (item.widthPt <= 0.0 || item.heightPt <= 0.0 || item.annotations.empty()) return;
+
+    bool hasHighlights = false;
+    for (const auto& a : item.annotations) {
+        if (a.is_active && a.type == ANNOT_HIGHLIGHT) {
+            hasHighlights = true;
+            break;
+        }
+    }
+    if (!hasHighlights) return;
+
+    double scaleX = (double)fullW / item.widthPt;
+    double scaleY = (double)fullH / item.heightPt;
+
+    struct PixRect { int x1, y1, x2, y2; };
+    std::vector<PixRect> pixRects;
+    std::vector<std::pair<int, int>> spans;
+
+    for (const auto& a : item.annotations) {
+        if (!a.is_active || a.type != ANNOT_HIGHLIGHT) continue;
+
+        float alpha = std::clamp(a.opacity, 0.1f, 1.0f);
+        COLORREF c = (a.color != 0) ? a.color : RGB(255, 235, 59);
+        int hlR = std::clamp((int)std::round(255.0f - (255.0f - (float)GetRValue(c)) * alpha), 0, 255);
+        int hlG = std::clamp((int)std::round(255.0f - (255.0f - (float)GetGValue(c)) * alpha), 0, 255);
+        int hlB = std::clamp((int)std::round(255.0f - (255.0f - (float)GetBValue(c)) * alpha), 0, 255);
+
+        pixRects.clear();
+        int minPy = tileH, maxPy = 0;
+
+        auto pushRect = [&](float leftPt, float bottomPt, float rightPt, float topPt) {
+            int fx1 = (int)std::floor(std::min(leftPt, rightPt) * scaleX);
+            int fx2 = (int)std::ceil(std::max(leftPt, rightPt) * scaleX);
+            int fy1 = (int)std::floor((item.heightPt - std::max(bottomPt, topPt)) * scaleY);
+            int fy2 = (int)std::ceil((item.heightPt - std::min(bottomPt, topPt)) * scaleY);
+
+            int rx1 = std::max(0, fx1 - tileX);
+            int rx2 = std::min(tileW, fx2 - tileX);
+            int ry1 = std::max(0, fy1 - tileY);
+            int ry2 = std::min(tileH, fy2 - tileY);
+            if (rx2 > rx1 && ry2 > ry1) {
+                pixRects.push_back({ rx1, ry1, rx2, ry2 });
+                minPy = std::min(minPy, ry1);
+                maxPy = std::max(maxPy, ry2);
+            }
+        };
+
+        if (!a.rects.empty()) {
+            for (const auto& r : a.rects) {
+                pushRect(r.left, r.bottom, r.right, r.top);
+            }
+        } else {
+            pushRect(a.rectX1, a.rectY1, a.rectX2, a.rectY2);
+        }
+
+        if (pixRects.empty()) continue;
+
+        for (int py = minPy; py < maxPy; ++py) {
+            spans.clear();
+            for (const auto& pr : pixRects) {
+                if (py >= pr.y1 && py < pr.y2) {
+                    spans.push_back({ pr.x1, pr.x2 });
+                }
+            }
+            if (spans.empty()) continue;
+
+            if (spans.size() > 1) {
+                std::sort(spans.begin(), spans.end());
+                size_t writeIdx = 0;
+                for (size_t k = 1; k < spans.size(); ++k) {
+                    if (spans[k].first <= spans[writeIdx].second) {
+                        spans[writeIdx].second = std::max(spans[writeIdx].second, spans[k].second);
+                    } else {
+                        spans[++writeIdx] = spans[k];
+                    }
+                }
+                spans.resize(writeIdx + 1);
+            }
+
+            BYTE* rowBase = bgraBuf + (size_t)py * strideBytes;
+            for (const auto& sp : spans) {
+                BYTE* px = rowBase + (size_t)sp.first * 4;
+                for (int x = sp.first; x < sp.second; ++x, px += 4) {
+                    px[0] = (BYTE)((px[0] * hlB) / 255);
+                    px[1] = (BYTE)((px[1] * hlG) / 255);
+                    px[2] = (BYTE)((px[2] * hlR) / 255);
+                }
+            }
+        }
+    }
+}
+
+static void EnsurePageRotation(FPDF_PAGE p, const PageItem& item) {
+    if (!p) return;
+    if (item.baseRotation < 0) {
+        item.baseRotation = FPDFPage_GetRotation(p);
+        if (item.baseRotation < 0) item.baseRotation = 0;
+    }
+    int targetRot = (item.baseRotation + item.rotationDelta + 4) % 4;
+    if (FPDFPage_GetRotation(p) != targetRot) {
+        FPDFPage_SetRotation(p, targetRot);
+    }
+}
+
 PDFApp::PDFApp()
     : m_hInstance(NULL)
     , m_hWndMain(NULL)
@@ -75,6 +291,9 @@ PDFApp::PDFApp()
     , m_activePageIndex(0)
     , m_zoom(1.0f)
     , m_tool(TOOL_PAN)
+    , m_highlightEverywhere(false)
+    , m_freeFormHighlight(false)
+    , m_isDarkMode(false)
     , m_isModified(false)
     , m_sidebarVisible(true)
     , m_ribbonCollapsed(false)
@@ -85,7 +304,7 @@ PDFApp::PDFApp()
     , m_totalLayoutWidth(0)
     , m_maxDisplayWidth(0)
     , m_isZooming(false)
-    , m_isDarkMode(false)
+    , m_pasteDocId(0)
     , m_gdiplusToken(0)
 {
     m_penConfig = { RGB(220, 38, 38), 2.5f, 1.0f };
@@ -110,6 +329,8 @@ bool PDFApp::Initialize(HINSTANCE hInstance, HWND hWndMain) {
     // Load reading session history & preferences
     SessionHistory::Instance().Load();
     m_isDarkMode = SessionHistory::Instance().IsDarkMode();
+    m_highlightEverywhere = SessionHistory::Instance().IsHighlightEverywhere();
+    m_freeFormHighlight = SessionHistory::Instance().IsFreeFormHighlight();
     SetDarkMode(m_isDarkMode);
 
     UpdateTitleBar();
@@ -162,6 +383,12 @@ void PDFApp::InvalidateD2DCache(int pageIdx) {
             }
         }
         m_d2dPageCache.clear();
+        for (auto& pair : m_d2dTileCache) {
+            if (pair.second.pBitmap) {
+                pair.second.pBitmap->Release();
+            }
+        }
+        m_d2dTileCache.clear();
     } else {
         auto it = m_d2dPageCache.find(pageIdx);
         if (it != m_d2dPageCache.end()) {
@@ -169,6 +396,13 @@ void PDFApp::InvalidateD2DCache(int pageIdx) {
                 it->second.pBitmap->Release();
             }
             m_d2dPageCache.erase(it);
+        }
+        auto itTile = m_d2dTileCache.find(pageIdx);
+        if (itTile != m_d2dTileCache.end()) {
+            if (itTile->second.pBitmap) {
+                itTile->second.pBitmap->Release();
+            }
+            m_d2dTileCache.erase(itTile);
         }
     }
 }
@@ -482,10 +716,9 @@ bool PDFApp::Undo() {
         m_activePageIndex = std::min(prevState.activePageIndex, (int)m_activePages.size() - 1);
         m_selectedPages = prevState.selectedPages;
 
-        // Invalidate ONLY Layer 2 (Annotation Overlay) for changed pages!
-        // Base PDF Surface (Layer 1) remains 100% in RAM!
+        // Invalidate caches for changed pages (D2D cache includes Multiply-blended highlights)
         for (int pIdx : changedPages) {
-            InvalidateAnnotCache(pIdx);
+            InvalidatePageCache(pIdx);
             if (m_hWndSidebar && m_sidebarVisible) {
                 NavigationSidebar::InvalidatePageThumbnail(m_hWndSidebar, pIdx);
             }
@@ -553,10 +786,9 @@ bool PDFApp::Redo() {
         m_activePageIndex = std::min(nextState.activePageIndex, (int)m_activePages.size() - 1);
         m_selectedPages = nextState.selectedPages;
 
-        // Invalidate ONLY Layer 2 (Annotation Overlay) for changed pages!
-        // Base PDF Surface (Layer 1) remains 100% in RAM!
+        // Invalidate caches for changed pages (D2D cache includes Multiply-blended highlights)
         for (int pIdx : changedPages) {
-            InvalidateAnnotCache(pIdx);
+            InvalidatePageCache(pIdx);
             if (m_hWndSidebar && m_sidebarVisible) {
                 NavigationSidebar::InvalidatePageThumbnail(m_hWndSidebar, pIdx);
             }
@@ -590,6 +822,19 @@ bool PDFApp::Redo() {
     return true;
 }
 
+void PDFApp::OpenInNewWindowOrCurrent(const std::wstring& filePath) {
+    if (filePath.empty()) return;
+    if (HasDocument()) {
+        WCHAR exePath[MAX_PATH] = { 0 };
+        if (GetModuleFileNameW(NULL, exePath, MAX_PATH) > 0) {
+            std::wstring params = L"\"" + filePath + L"\"";
+            ShellExecuteW(NULL, L"open", exePath, params.c_str(), NULL, SW_SHOWNORMAL);
+            return;
+        }
+    }
+    OpenDocument(filePath);
+}
+
 bool PDFApp::OpenDocument(const std::wstring& filePath) {
     SaveCurrentSession();
     CloseDocument();
@@ -609,18 +854,7 @@ bool PDFApp::OpenDocument(const std::wstring& filePath) {
     int docId = ++m_nextDocId;
     m_docStore[docId] = { docId, filePath, doc, pageCount };
 
-    // Lazy Page Metric Parsing:
-    // Only load page 0 as standard sample page for scroll layout calculation (prevents memory spike)
-    double defaultW = 595.28, defaultH = 841.89; // Standard A4 points
-    if (pageCount > 0) {
-        FPDF_PAGE p0 = FPDF_LoadPage(doc, 0);
-        if (p0) {
-            defaultW = FPDF_GetPageWidth(p0);
-            defaultH = FPDF_GetPageHeight(p0);
-            FPDF_ClosePage(p0);
-        }
-    }
-
+    // Query each page's actual dimensions dynamically via PDFium
     m_activePages.clear();
     m_activePages.reserve(pageCount);
     for (int i = 0; i < pageCount; ++i) {
@@ -629,8 +863,16 @@ bool PDFApp::OpenDocument(const std::wstring& filePath) {
         item.source_file_id = docId;
         item.original_page_index = i;
         item.is_blank_page = false;
-        item.widthPt = defaultW;
-        item.heightPt = defaultH;
+        item.baseRotation = -1;
+        item.rotationDelta = 0;
+        FS_SIZEF sz = { 595.28f, 841.89f };
+        if (FPDF_GetPageSizeByIndexF(doc, i, &sz) && sz.width > 1.0f && sz.height > 1.0f) {
+            item.widthPt = (double)sz.width;
+            item.heightPt = (double)sz.height;
+        } else {
+            item.widthPt = 595.28;
+            item.heightPt = 841.89;
+        }
         m_activePages.push_back(item);
     }
 
@@ -686,7 +928,7 @@ bool PDFApp::OpenDocument(const std::wstring& filePath) {
             if (this->m_hWndSidebar && this->m_sidebarVisible) {
                 NavigationSidebar::ScrollToPage(this->m_hWndSidebar, targetPage);
             }
-        });
+        }, 30000);
     }
 
     SaveCurrentSession();
@@ -753,48 +995,12 @@ bool PDFApp::SaveDocument(const std::wstring& filePath) {
         }
 
         if (p) {
-            if (!item.annotations.empty()) {
-                for (const auto& a : item.annotations) {
-                    if (!a.is_active) continue;
-                    int r = GetRValue(a.color);
-                    int gVal = GetGValue(a.color);
-                    int b = GetBValue(a.color);
-                    int alpha = std::clamp((int)(a.opacity * 255.0f), 10, 255);
-
-                    if (a.type == ANNOT_HIGHLIGHT) {
-                        FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(p, FPDF_ANNOT_HIGHLIGHT);
-                        if (annot) {
-                            FS_RECTF rect = { a.rectX1, a.rectY1, a.rectX2, a.rectY2 };
-                            FPDFAnnot_SetRect(annot, &rect);
-                            FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, r, gVal, b, alpha);
-                            FS_QUADPOINTSF quad = { a.rectX1, a.rectY2, a.rectX2, a.rectY2, a.rectX1, a.rectY1, a.rectX2, a.rectY1 };
-                            FPDFAnnot_AppendAttachmentPoints(annot, &quad);
-                            FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT);
-                            FPDFPage_CloseAnnot(annot);
-                        }
-                        FPDF_PAGEOBJECT rObj = FPDFPageObj_CreateNewRect(a.rectX1, a.rectY1, a.rectX2 - a.rectX1, a.rectY2 - a.rectY1);
-                        if (rObj) {
-                            FPDFPageObj_SetFillColor(rObj, r, gVal, b, (int)(alpha * 0.7f));
-                            FPDFPath_SetDrawMode(rObj, 1, 0);
-                            FPDFPage_InsertObject(p, rObj);
-                        }
-                    } else if (a.type == ANNOT_INK && a.points.size() > 1) {
-                        FPDF_PAGEOBJECT path = FPDFPageObj_CreateNewPath(a.points[0].x, a.points[0].y);
-                        if (path) {
-                            for (size_t k = 1; k < a.points.size(); ++k) {
-                                FPDFPath_LineTo(path, a.points[k].x, a.points[k].y);
-                            }
-                            FPDFPageObj_SetStrokeColor(path, r, gVal, b, alpha);
-                            FPDFPageObj_SetStrokeWidth(path, a.strokeWidth > 0 ? a.strokeWidth : 2.5f);
-                            FPDFPath_SetDrawMode(path, 0, 1);
-                            FPDFPage_InsertObject(p, path);
-                        }
-                    }
-                }
-                FPDFPage_GenerateContent(p);
-            } else if (item.is_blank_page) {
-                FPDFPage_GenerateContent(p);
+            if (!item.is_blank_page && item.rotationDelta != 0) {
+                int baseRot = FPDFPage_GetRotation(p);
+                if (baseRot < 0) baseRot = 0;
+                FPDFPage_SetRotation(p, (baseRot + item.rotationDelta) % 4);
             }
+            WriteAnnotationsToPdfPage(p, item);
             FPDF_ClosePage(p);
         }
     }
@@ -854,17 +1060,7 @@ bool PDFApp::SaveDocument(const std::wstring& filePath) {
     int newDocId = ++m_nextDocId;
     m_docStore[newDocId] = { newDocId, m_filePath, newDoc, newPageCount };
 
-    // Lazy Metric Parsing on re-opened doc:
-    double defaultW = 595.28, defaultH = 841.89;
-    if (newPageCount > 0) {
-        FPDF_PAGE p0 = FPDF_LoadPage(newDoc, 0);
-        if (p0) {
-            defaultW = FPDF_GetPageWidth(p0);
-            defaultH = FPDF_GetPageHeight(p0);
-            FPDF_ClosePage(p0);
-        }
-    }
-
+    // Per-page metric parsing on re-opened doc:
     m_activePages.clear();
     m_activePages.reserve(newPageCount);
     for (int i = 0; i < newPageCount; ++i) {
@@ -873,12 +1069,23 @@ bool PDFApp::SaveDocument(const std::wstring& filePath) {
         item.source_file_id = newDocId;
         item.original_page_index = i;
         item.is_blank_page = false;
-        item.widthPt = defaultW;
-        item.heightPt = defaultH;
+        item.baseRotation = -1;
+        item.rotationDelta = 0;
+        FS_SIZEF sz = { 595.28f, 841.89f };
+        if (FPDF_GetPageSizeByIndexF(newDoc, i, &sz) && sz.width > 1.0f && sz.height > 1.0f) {
+            item.widthPt = (double)sz.width;
+            item.heightPt = (double)sz.height;
+        } else {
+            item.widthPt = 595.28;
+            item.heightPt = 841.89;
+        }
         m_activePages.push_back(item);
     }
 
     m_savedPages = m_activePages;
+    m_copiedPageIndices.clear();
+    m_copiedPageSpecs.clear();
+    m_pasteDocId = 0;
     m_isModified = false;
     ClearUndoRedo();
 
@@ -944,6 +1151,9 @@ void PDFApp::CloseDocument() {
     m_docStore.clear();
     m_activePages.clear();
     m_savedPages.clear();
+    m_copiedPageIndices.clear();
+    m_copiedPageSpecs.clear();
+    m_pasteDocId = 0;
     ClearUndoRedo();
     m_filePath = L"";
     m_isModified = false;
@@ -1050,22 +1260,22 @@ void PDFApp::AppendPdfFiles() {
             int docId = ++m_nextDocId;
             m_docStore[docId] = { docId, filePath, srcDoc, srcCount };
 
-            double defaultW = 595.28, defaultH = 841.89;
-            FPDF_PAGE p0 = FPDF_LoadPage(srcDoc, 0);
-            if (p0) {
-                defaultW = FPDF_GetPageWidth(p0);
-                defaultH = FPDF_GetPageHeight(p0);
-                FPDF_ClosePage(p0);
-            }
-
             for (int i = 0; i < srcCount; ++i) {
                 PageItem item;
                 item.id = ++m_nextPageId;
                 item.source_file_id = docId;
                 item.original_page_index = i;
                 item.is_blank_page = false;
-                item.widthPt = defaultW;
-                item.heightPt = defaultH;
+                item.baseRotation = -1;
+                item.rotationDelta = 0;
+                FS_SIZEF sz = { 595.28f, 841.89f };
+                if (FPDF_GetPageSizeByIndexF(srcDoc, i, &sz) && sz.width > 1.0f && sz.height > 1.0f) {
+                    item.widthPt = (double)sz.width;
+                    item.heightPt = (double)sz.height;
+                } else {
+                    item.widthPt = 595.28;
+                    item.heightPt = 841.89;
+                }
                 m_activePages.push_back(item);
             }
             totalAppendedPages += srcCount;
@@ -1227,6 +1437,379 @@ bool PDFApp::MoveSelectedPagesDown() {
     return MoveSelectedPages(lastSel + 2);
 }
 
+static void RotatePointBySteps(float& x, float& y, double oldW, double oldH, int stepsCW) {
+    int s = ((stepsCW % 4) + 4) % 4;
+    if (s == 1) {
+        float nx = y;
+        float ny = (float)(oldW - x);
+        x = nx;
+        y = ny;
+    } else if (s == 2) {
+        x = (float)(oldW - x);
+        y = (float)(oldH - y);
+    } else if (s == 3) {
+        float nx = (float)(oldH - y);
+        float ny = x;
+        x = nx;
+        y = ny;
+    }
+}
+
+void PDFApp::RotateSelectedPages(int deltaSteps) {
+    if (m_activePages.empty()) return;
+    if (m_selectedPages.empty()) {
+        if (m_activePageIndex >= 0 && m_activePageIndex < (int)m_activePages.size()) {
+            m_selectedPages.insert(m_activePageIndex);
+        } else {
+            return;
+        }
+    }
+
+    int normSteps = ((deltaSteps % 4) + 4) % 4;
+    if (normSteps == 0) return;
+
+    RecordStateBeforeEdit();
+    InvalidatePageCache(-1);
+
+    for (int pageIdx : m_selectedPages) {
+        if (pageIdx < 0 || pageIdx >= (int)m_activePages.size()) continue;
+        PageItem& item = m_activePages[pageIdx];
+        double oldW = item.widthPt;
+        double oldH = item.heightPt;
+
+        item.rotationDelta = (item.rotationDelta + normSteps) % 4;
+
+        if (!item.is_blank_page) {
+            FPDF_DOCUMENT doc = nullptr;
+            auto itDoc = m_docStore.find(item.source_file_id);
+            if (itDoc != m_docStore.end() && itDoc->second.doc) {
+                doc = itDoc->second.doc;
+            }
+            if (doc) {
+                int pageCount = FPDF_GetPageCount(doc);
+                int safeIdx = std::max(0, std::min(pageCount - 1, item.original_page_index));
+                FPDF_PAGE p = FPDF_LoadPage(doc, safeIdx);
+                if (p) {
+                    if (item.baseRotation < 0) {
+                        item.baseRotation = FPDFPage_GetRotation(p);
+                        if (item.baseRotation < 0) item.baseRotation = 0;
+                    }
+                    int newRot = (item.baseRotation + item.rotationDelta) % 4;
+                    FPDFPage_SetRotation(p, newRot);
+                    float realW = FPDF_GetPageWidthF(p);
+                    float realH = FPDF_GetPageHeightF(p);
+                    if (realW > 1.0f && realH > 1.0f) {
+                        item.widthPt = (double)realW;
+                        item.heightPt = (double)realH;
+                    } else if (normSteps % 2 == 1) {
+                        std::swap(item.widthPt, item.heightPt);
+                    }
+                    FPDF_ClosePage(p);
+                }
+            }
+        } else {
+            if (normSteps % 2 == 1) {
+                std::swap(item.widthPt, item.heightPt);
+            }
+        }
+
+        // Transform any in-memory annotations to match new rotated visual bounds
+        for (auto& a : item.annotations) {
+            if (a.type == ANNOT_HIGHLIGHT) {
+                auto rotateRect = [&](float& x1, float& y1, float& x2, float& y2) {
+                    float cx1 = x1, cy1 = y1, cx2 = x2, cy2 = y2;
+                    RotatePointBySteps(cx1, cy1, oldW, oldH, normSteps);
+                    RotatePointBySteps(cx2, cy2, oldW, oldH, normSteps);
+                    x1 = std::min(cx1, cx2);
+                    x2 = std::max(cx1, cx2);
+                    y1 = std::min(cy1, cy2);
+                    y2 = std::max(cy1, cy2);
+                };
+                rotateRect(a.rectX1, a.rectY1, a.rectX2, a.rectY2);
+                for (auto& r : a.rects) {
+                    float rx1 = r.left, ry1 = r.bottom, rx2 = r.right, ry2 = r.top;
+                    rotateRect(rx1, ry1, rx2, ry2);
+                    r.left = rx1; r.bottom = ry1; r.right = rx2; r.top = ry2;
+                }
+            } else {
+                for (auto& pt : a.points) {
+                    RotatePointBySteps(pt.x, pt.y, oldW, oldH, normSteps);
+                }
+            }
+        }
+    }
+
+    m_isModified = (m_activePages != m_savedPages);
+    UpdateLayoutFromActivePages();
+    CommitStateAfterEdit();
+    RefreshAllViews();
+    TrimWorkingSetMemory();
+}
+
+void PDFApp::CopySelectedPages() {
+    if (!HasDocument() || m_activePages.empty()) return;
+
+    std::vector<int> sel;
+    for (int idx : m_selectedPages) {
+        if (idx >= 0 && idx < (int)m_activePages.size()) {
+            sel.push_back(idx);
+        }
+    }
+    if (sel.empty() && m_activePageIndex >= 0 && m_activePageIndex < (int)m_activePages.size()) {
+        sel.push_back(m_activePageIndex);
+    }
+    if (sel.empty()) return;
+
+    // 1. Store selected page indices and snapshots in internal buffer for PDF duplication
+    m_copiedPageIndices = sel;
+    m_copiedPageSpecs.clear();
+    m_copiedPageSpecs.reserve(sel.size());
+    for (int idx : sel) {
+        const PageItem& item = m_activePages[idx];
+        CopiedPageSpec spec;
+        spec.activeIdxSnapshot = idx;
+        spec.source_file_id = item.source_file_id;
+        spec.original_page_index = item.original_page_index;
+        spec.is_blank_page = item.is_blank_page;
+        spec.baseRotation = item.baseRotation;
+        spec.rotationDelta = item.rotationDelta;
+        spec.widthPt = item.widthPt;
+        spec.heightPt = item.heightPt;
+        spec.annotations = item.annotations;
+        m_copiedPageSpecs.push_back(std::move(spec));
+    }
+
+    // 2. Render primary selected page at 180 DPI (within 150-200 DPI), encode clean JPEG,
+    //    and push universal 24-bpp bottom-up CF_DIB to Windows Clipboard
+    int primaryIdx = sel[0];
+    const PageItem& primaryItem = m_activePages[primaryIdx];
+    double ptW = primaryItem.widthPt;
+    double ptH = primaryItem.heightPt;
+
+    const double dpi = 180.0;
+    int targetW = std::max(1, (int)std::round(ptW * (dpi / 72.0)));
+    int targetH = std::max(1, (int)std::round(ptH * (dpi / 72.0)));
+
+    FPDF_BITMAP bmp = FPDFBitmap_Create(targetW, targetH, 0);
+    if (!bmp) return;
+    FPDFBitmap_FillRect(bmp, 0, 0, targetW, targetH, 0xFFFFFFFF);
+
+    if (!primaryItem.is_blank_page) {
+        auto itDoc = m_docStore.find(primaryItem.source_file_id);
+        if (itDoc != m_docStore.end() && itDoc->second.doc) {
+            int pageCount = FPDF_GetPageCount(itDoc->second.doc);
+            int safeIdx = std::max(0, std::min(pageCount - 1, primaryItem.original_page_index));
+            FPDF_PAGE p = FPDF_LoadPage(itDoc->second.doc, safeIdx);
+            if (p) {
+                EnsurePageRotation(p, primaryItem);
+                FPDF_RenderPageBitmap(bmp, p, 0, 0, targetW, targetH, 0, FPDF_ANNOT);
+                FPDF_ClosePage(p);
+            }
+        }
+    }
+
+    const void* buf = FPDFBitmap_GetBuffer(bmp);
+    int stride = FPDFBitmap_GetStride(bmp);
+
+    ApplyMultiplyHighlightsToPixelBuffer((BYTE*)buf, stride, 0, 0, targetW, targetH, targetW, targetH, primaryItem);
+
+    {
+        Gdiplus::Bitmap gdiBmp(targetW, targetH, stride, PixelFormat32bppRGB, (BYTE*)buf);
+        if (!primaryItem.annotations.empty()) {
+            Gdiplus::Graphics g(&gdiBmp);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            RenderAnnotationsToGraphics(g, primaryIdx, targetW, targetH, false);
+        }
+
+        // Encode as clean JPEG in an in-memory IStream
+        CLSID jpgClsid;
+        bool clipboardOk = false;
+        if (GetEncoderClsid(L"image/jpeg", &jpgClsid) >= 0) {
+            IStream* pStream = nullptr;
+            if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &pStream)) && pStream) {
+                ULONG quality = 92;
+                Gdiplus::EncoderParameters encoderParams;
+                encoderParams.Count = 1;
+                encoderParams.Parameter[0].Guid = Gdiplus::EncoderQuality;
+                encoderParams.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+                encoderParams.Parameter[0].NumberOfValues = 1;
+                encoderParams.Parameter[0].Value = &quality;
+
+                if (gdiBmp.Save(pStream, &jpgClsid, &encoderParams) == Gdiplus::Ok) {
+                    LARGE_INTEGER zero = {};
+                    pStream->Seek(zero, STREAM_SEEK_SET, NULL);
+                    Gdiplus::Bitmap jpgDecoded(pStream);
+                    if (jpgDecoded.GetLastStatus() == Gdiplus::Ok) {
+                        UINT w = jpgDecoded.GetWidth();
+                        UINT h = jpgDecoded.GetHeight();
+                        Gdiplus::Rect lockRc(0, 0, (INT)w, (INT)h);
+                        Gdiplus::BitmapData bd;
+                        if (jpgDecoded.LockBits(&lockRc, Gdiplus::ImageLockModeRead, PixelFormat24bppRGB, &bd) == Gdiplus::Ok) {
+                            DWORD dibRowStride = (((DWORD)w * 3 + 3) & ~3);
+                            DWORD imageSize = dibRowStride * (DWORD)h;
+                            HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + imageSize);
+                            if (hDib) {
+                                BYTE* pDib = (BYTE*)GlobalLock(hDib);
+                                if (pDib) {
+                                    BITMAPINFOHEADER* bih = (BITMAPINFOHEADER*)pDib;
+                                    memset(bih, 0, sizeof(BITMAPINFOHEADER));
+                                    bih->biSize = sizeof(BITMAPINFOHEADER);
+                                    bih->biWidth = (LONG)w;
+                                    bih->biHeight = (LONG)h; // Bottom-up positive height for universal app compatibility
+                                    bih->biPlanes = 1;
+                                    bih->biBitCount = 24;
+                                    bih->biCompression = BI_RGB;
+                                    bih->biSizeImage = imageSize;
+
+                                    BYTE* dstPixels = pDib + sizeof(BITMAPINFOHEADER);
+                                    for (UINT y = 0; y < h; ++y) {
+                                        const BYTE* srcRow = (const BYTE*)bd.Scan0 + (INT)y * bd.Stride;
+                                        BYTE* dstRow = dstPixels + (h - 1 - y) * dibRowStride;
+                                        memcpy(dstRow, srcRow, (size_t)w * 3);
+                                    }
+                                    GlobalUnlock(hDib);
+
+                                    if (OpenClipboard(m_hWndMain)) {
+                                        EmptyClipboard();
+                                        if (SetClipboardData(CF_DIB, hDib)) {
+                                            clipboardOk = true;
+                                        } else {
+                                            GlobalFree(hDib);
+                                        }
+                                        CloseClipboard();
+                                    } else {
+                                        GlobalFree(hDib);
+                                    }
+                                } else {
+                                    GlobalFree(hDib);
+                                }
+                            }
+                            jpgDecoded.UnlockBits(&bd);
+                        }
+                    }
+                }
+                pStream->Release();
+            }
+        }
+    }
+
+    FPDFBitmap_Destroy(bmp);
+    TrimWorkingSetMemory();
+
+    std::wstring msg = (sel.size() == 1)
+        ? (L"Copied Page " + std::to_wstring(primaryIdx + 1) + L" (image ready to paste)")
+        : (L"Copied " + std::to_wstring(sel.size()) + L" pages (Page " + std::to_wstring(primaryIdx + 1) + L" image on clipboard)");
+    ShowGhostPopup(msg);
+}
+
+void PDFApp::PastePages() {
+    if (!HasDocument() || m_copiedPageSpecs.empty()) return;
+
+    RecordStateBeforeEdit();
+    InvalidatePageCache(-1);
+
+    // Ensure scratch paste document exists in m_docStore
+    FPDF_DOCUMENT pasteDoc = nullptr;
+    if (m_pasteDocId > 0) {
+        auto itP = m_docStore.find(m_pasteDocId);
+        if (itP != m_docStore.end() && itP->second.doc) {
+            pasteDoc = itP->second.doc;
+        }
+    }
+    if (!pasteDoc) {
+        pasteDoc = FPDF_CreateNewDocument();
+        if (!pasteDoc) return;
+        m_pasteDocId = ++m_nextDocId;
+        m_docStore[m_pasteDocId] = { m_pasteDocId, L"", pasteDoc, 0 };
+    }
+
+    // Insert immediately after the currently selected page
+    int insertIdx = m_activePageIndex + 1;
+    if (!m_selectedPages.empty()) {
+        insertIdx = *m_selectedPages.rbegin() + 1;
+    }
+    insertIdx = std::max(0, std::min((int)m_activePages.size(), insertIdx));
+
+    std::vector<PageItem> newItems;
+    newItems.reserve(m_copiedPageSpecs.size());
+
+    for (const auto& spec : m_copiedPageSpecs) {
+        PageItem newItem;
+        newItem.id = ++m_nextPageId;
+        newItem.baseRotation = spec.baseRotation;
+        newItem.rotationDelta = spec.rotationDelta;
+        newItem.widthPt = spec.widthPt;
+        newItem.heightPt = spec.heightPt;
+        newItem.annotations = spec.annotations;
+        for (auto& a : newItem.annotations) {
+            a.id = ++m_nextAnnotId;
+        }
+
+        if (spec.is_blank_page) {
+            newItem.is_blank_page = true;
+            newItem.source_file_id = 0;
+            newItem.original_page_index = -1;
+            newItems.push_back(std::move(newItem));
+        } else {
+            FPDF_DOCUMENT srcDoc = nullptr;
+            auto itSrc = m_docStore.find(spec.source_file_id);
+            if (itSrc != m_docStore.end() && itSrc->second.doc) {
+                srcDoc = itSrc->second.doc;
+            }
+            if (!srcDoc) continue;
+
+            int destIdx = FPDF_GetPageCount(pasteDoc);
+            std::string pageRange = std::to_string(spec.original_page_index + 1);
+            if (FPDF_ImportPages(pasteDoc, srcDoc, pageRange.c_str(), destIdx)) {
+                m_docStore[m_pasteDocId].pageCount = FPDF_GetPageCount(pasteDoc);
+                FPDF_PAGE pNew = FPDF_LoadPage(pasteDoc, destIdx);
+                if (pNew) {
+                    int baseRot = (spec.baseRotation >= 0) ? spec.baseRotation : FPDFPage_GetRotation(pNew);
+                    if (baseRot < 0) baseRot = 0;
+                    int targetRot = (baseRot + spec.rotationDelta + 4) % 4;
+                    if (FPDFPage_GetRotation(pNew) != targetRot) {
+                        FPDFPage_SetRotation(pNew, targetRot);
+                    }
+                    newItem.baseRotation = baseRot;
+                    float realW = FPDF_GetPageWidthF(pNew);
+                    float realH = FPDF_GetPageHeightF(pNew);
+                    if (realW > 1.0f && realH > 1.0f) {
+                        newItem.widthPt = (double)realW;
+                        newItem.heightPt = (double)realH;
+                    }
+                    FPDF_ClosePage(pNew);
+                }
+                newItem.is_blank_page = false;
+                newItem.source_file_id = m_pasteDocId;
+                newItem.original_page_index = destIdx;
+                newItems.push_back(std::move(newItem));
+            }
+        }
+    }
+
+    if (newItems.empty()) return;
+
+    m_activePages.insert(m_activePages.begin() + insertIdx, newItems.begin(), newItems.end());
+    m_selectedPages.clear();
+    for (size_t k = 0; k < newItems.size(); ++k) {
+        m_selectedPages.insert(insertIdx + (int)k);
+    }
+    m_activePageIndex = insertIdx;
+    m_anchorPageIndex = insertIdx;
+    m_isModified = (m_activePages != m_savedPages);
+
+    UpdateLayoutFromActivePages();
+    CommitStateAfterEdit();
+    RefreshAllViews();
+    if (m_hWndCanvas) {
+        ContinuousCanvas::ScrollToPage(m_hWndCanvas, insertIdx);
+    }
+    if (m_hWndSidebar && m_sidebarVisible) {
+        NavigationSidebar::ScrollToPage(m_hWndSidebar, insertIdx);
+    }
+    TrimWorkingSetMemory();
+}
+
 void PDFApp::ExportSelectedPagesToJpg() {
     if (!HasDocument() || m_selectedPages.empty()) {
         MessageBoxW(m_hWndMain, L"Please select at least 1 page to extract!", L"Notice", MB_OK | MB_ICONWARNING);
@@ -1335,6 +1918,7 @@ void PDFApp::ExportSelectedPagesToJpg() {
             if (itDoc != m_docStore.end() && itDoc->second.doc) {
                 FPDF_PAGE p = FPDF_LoadPage(itDoc->second.doc, item.original_page_index);
                 if (p) {
+                    EnsurePageRotation(p, item);
                     FPDF_RenderPageBitmap(bmp, p, 0, 0, targetW, targetH, 0, FPDF_ANNOT);
                     FPDF_ClosePage(p);
                 }
@@ -1344,47 +1928,14 @@ void PDFApp::ExportSelectedPagesToJpg() {
         const void* buf = FPDFBitmap_GetBuffer(bmp);
         int stride = FPDFBitmap_GetStride(bmp);
 
+        ApplyMultiplyHighlightsToPixelBuffer((BYTE*)buf, stride, 0, 0, targetW, targetH, targetW, targetH, item);
+
         Gdiplus::Bitmap gdiBmp(targetW, targetH, stride, PixelFormat32bppRGB, (BYTE*)buf);
 
         if (!item.annotations.empty()) {
             Gdiplus::Graphics g(&gdiBmp);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            double scaleX = (double)targetW / ptW;
-            double scaleY = (double)targetH / ptH;
-            for (const auto& a : item.annotations) {
-                if (!a.is_active) continue;
-                if (a.type == ANNOT_HIGHLIGHT) {
-                    float x1 = (float)(a.rectX1 * scaleX);
-                    float x2 = (float)(a.rectX2 * scaleX);
-                    float yTop = (float)((ptH - a.rectY2) * scaleY);
-                    float yBottom = (float)((ptH - a.rectY1) * scaleY);
-
-                    float rX = std::min(x1, x2);
-                    float rY = std::min(yTop, yBottom);
-                    float rW = std::abs(x2 - x1);
-                    float rH = std::abs(yBottom - yTop);
-
-                    Gdiplus::SolidBrush hlBrush(Gdiplus::Color(115, 255, 235, 59));
-                    g.FillRectangle(&hlBrush, rX, rY, rW, rH);
-                } else if (a.type == ANNOT_INK && a.points.size() > 1) {
-                    float penW = (float)(a.strokeWidth * scaleX);
-                    if (penW < 1.5f) penW = 1.5f;
-                    Gdiplus::Pen inkPen(Gdiplus::Color(255, 220, 38, 38), penW);
-                    inkPen.SetStartCap(Gdiplus::LineCapRound);
-                    inkPen.SetEndCap(Gdiplus::LineCapRound);
-                    inkPen.SetLineJoin(Gdiplus::LineJoinRound);
-
-                    Gdiplus::GraphicsPath path;
-                    for (size_t k = 0; k < a.points.size() - 1; ++k) {
-                        float sx1 = (float)(a.points[k].x * scaleX);
-                        float sy1 = (float)((ptH - a.points[k].y) * scaleY);
-                        float sx2 = (float)(a.points[k + 1].x * scaleX);
-                        float sy2 = (float)((ptH - a.points[k + 1].y) * scaleY);
-                        path.AddLine(sx1, sy1, sx2, sy2);
-                    }
-                    g.DrawPath(&inkPen, &path);
-                }
-            }
+            RenderAnnotationsToGraphics(g, pageIdx, targetW, targetH, false);
         }
 
         // File naming
@@ -1511,49 +2062,12 @@ void PDFApp::ExportSelectedPagesToPdf() {
         }
 
         if (p) {
-            // Replay virtual annotations (highlight, ink) if present
-            if (!item.annotations.empty()) {
-                for (const auto& a : item.annotations) {
-                    if (!a.is_active) continue;
-                    int r = GetRValue(a.color);
-                    int gVal = GetGValue(a.color);
-                    int b = GetBValue(a.color);
-                    int alpha = std::clamp((int)(a.opacity * 255.0f), 10, 255);
-
-                    if (a.type == ANNOT_HIGHLIGHT) {
-                        FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(p, FPDF_ANNOT_HIGHLIGHT);
-                        if (annot) {
-                            FS_RECTF rect = { a.rectX1, a.rectY1, a.rectX2, a.rectY2 };
-                            FPDFAnnot_SetRect(annot, &rect);
-                            FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, r, gVal, b, alpha);
-                            FS_QUADPOINTSF quad = { a.rectX1, a.rectY2, a.rectX2, a.rectY2, a.rectX1, a.rectY1, a.rectX2, a.rectY1 };
-                            FPDFAnnot_AppendAttachmentPoints(annot, &quad);
-                            FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT);
-                            FPDFPage_CloseAnnot(annot);
-                        }
-                        FPDF_PAGEOBJECT rObj = FPDFPageObj_CreateNewRect(a.rectX1, a.rectY1, a.rectX2 - a.rectX1, a.rectY2 - a.rectY1);
-                        if (rObj) {
-                            FPDFPageObj_SetFillColor(rObj, r, gVal, b, (int)(alpha * 0.7f));
-                            FPDFPath_SetDrawMode(rObj, 1, 0);
-                            FPDFPage_InsertObject(p, rObj);
-                        }
-                    } else if (a.type == ANNOT_INK && a.points.size() > 1) {
-                        FPDF_PAGEOBJECT path = FPDFPageObj_CreateNewPath(a.points[0].x, a.points[0].y);
-                        if (path) {
-                            for (size_t k = 1; k < a.points.size(); ++k) {
-                                FPDFPath_LineTo(path, a.points[k].x, a.points[k].y);
-                            }
-                            FPDFPageObj_SetStrokeColor(path, r, gVal, b, alpha);
-                            FPDFPageObj_SetStrokeWidth(path, a.strokeWidth > 0 ? a.strokeWidth : 2.5f);
-                            FPDFPath_SetDrawMode(path, 0, 1);
-                            FPDFPage_InsertObject(p, path);
-                        }
-                    }
-                }
-                FPDFPage_GenerateContent(p);
-            } else if (item.is_blank_page) {
-                FPDFPage_GenerateContent(p);
+            if (!item.is_blank_page && item.rotationDelta != 0) {
+                int baseRot = FPDFPage_GetRotation(p);
+                if (baseRot < 0) baseRot = 0;
+                FPDFPage_SetRotation(p, (baseRot + item.rotationDelta) % 4);
             }
+            WriteAnnotationsToPdfPage(p, item);
             FPDF_ClosePage(p);
         }
         destIndex++;
@@ -1744,11 +2258,22 @@ void PDFApp::PruneCache(int centerPageIdx) {
     int maxDist = (m_zoom > 1.5f) ? 0 : 1;
 
     for (auto it = m_d2dPageCache.begin(); it != m_d2dPageCache.end(); ) {
-        if (std::abs(it->first - centerPageIdx) > maxDist) {
+        if (std::abs(it->first - centerPageIdx) > maxDist || (m_zoom > 1.5f && !m_isZooming)) {
             if (it->second.pBitmap) {
                 it->second.pBitmap->Release();
             }
             it = m_d2dPageCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (auto it = m_d2dTileCache.begin(); it != m_d2dTileCache.end(); ) {
+        if (std::abs(it->first - centerPageIdx) > 1 || m_zoom <= 1.5f) {
+            if (it->second.pBitmap) {
+                it->second.pBitmap->Release();
+            }
+            it = m_d2dTileCache.erase(it);
         } else {
             ++it;
         }
@@ -1917,7 +2442,8 @@ ID2D1Bitmap* PDFApp::GetPageD2DBitmap(ID2D1RenderTarget* pRT, int pageIdx, int d
         D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)
         );
-        std::vector<uint32_t> whitePixels(destW * destH, 0xFFFFFFFF);
+        std::vector<uint32_t> whitePixels((size_t)destW * destH, 0xFFFFFFFF);
+        ApplyMultiplyHighlightsToPixelBuffer((BYTE*)whitePixels.data(), destW * 4, 0, 0, destW, destH, destW, destH, item);
         ID2D1Bitmap* pBitmap = nullptr;
         HRESULT hr = pRT->CreateBitmap(size, whitePixels.data(), destW * 4, props, &pBitmap);
         if (SUCCEEDED(hr) && pBitmap) {
@@ -1944,9 +2470,11 @@ ID2D1Bitmap* PDFApp::GetPageD2DBitmap(ID2D1RenderTarget* pRT, int pageIdx, int d
     FPDF_PAGE p = FPDF_LoadPage(doc, safeIdx);
     if (!p) return nullptr;
 
+    EnsurePageRotation(p, item);
+
     // Update real page size if needed
-    double realW = FPDF_GetPageWidth(p);
-    double realH = FPDF_GetPageHeight(p);
+    double realW = (double)FPDF_GetPageWidthF(p);
+    double realH = (double)FPDF_GetPageHeightF(p);
     if (std::abs(realW - item.widthPt) > 1.0 || std::abs(realH - item.heightPt) > 1.0) {
         PageItem& nonConstItem = m_activePages[pageIdx];
         nonConstItem.widthPt = realW;
@@ -1963,6 +2491,9 @@ ID2D1Bitmap* PDFApp::GetPageD2DBitmap(ID2D1RenderTarget* pRT, int pageIdx, int d
 
     const void* buffer = FPDFBitmap_GetBuffer(fpdfBmp);
     int stride = FPDFBitmap_GetStride(fpdfBmp);
+
+    // True Multiply blending directly on rendered viewport bitmap pixels for text highlights
+    ApplyMultiplyHighlightsToPixelBuffer((BYTE*)buffer, stride, 0, 0, destW, destH, destW, destH, item);
 
     // Direct2D GPU Texture Upload
     D2D1_SIZE_U size = D2D1::SizeU(destW, destH);
@@ -1981,6 +2512,125 @@ ID2D1Bitmap* PDFApp::GetPageD2DBitmap(ID2D1RenderTarget* pRT, int pageIdx, int d
             it->second.pBitmap->Release();
         }
         m_d2dPageCache[pageIdx] = { pBitmap, destW, destH, m_zoom };
+        return pBitmap;
+    }
+    return nullptr;
+}
+
+ID2D1Bitmap* PDFApp::GetPageD2DTile(ID2D1RenderTarget* pRT, int pageIdx, int fullW, int fullH,
+    int reqX, int reqY, int reqW, int reqH, int& outTileX, int& outTileY, int& outTileW, int& outTileH) {
+    if (!pRT || !HasDocument() || pageIdx < 0 || pageIdx >= (int)m_activePages.size()) return nullptr;
+    if (fullW <= 0 || fullH <= 0 || reqW <= 0 || reqH <= 0) return nullptr;
+
+    auto it = m_d2dTileCache.find(pageIdx);
+    if (it != m_d2dTileCache.end() && it->second.pBitmap) {
+        const auto& t = it->second;
+        if (m_isZooming) {
+            outTileX = t.tileX;
+            outTileY = t.tileY;
+            outTileW = t.tileW;
+            outTileH = t.tileH;
+            return t.pBitmap;
+        }
+        if (t.fullW == fullW && t.fullH == fullH &&
+            reqX >= t.tileX && reqY >= t.tileY &&
+            (reqX + reqW) <= (t.tileX + t.tileW) &&
+            (reqY + reqH) <= (t.tileY + t.tileH)) {
+            outTileX = t.tileX;
+            outTileY = t.tileY;
+            outTileW = t.tileW;
+            outTileH = t.tileH;
+            return t.pBitmap;
+        }
+    }
+
+    if (m_isZooming) {
+        return nullptr;
+    }
+
+    // Clamp tile with a small overscan margin (64px) strictly around visible viewport so panning is silky smooth
+    // while keeping offscreen bitmap allocation tiny (~4-6 MB max regardless of 600% zoom!)
+    const int PAD = 64;
+    int tileX = std::max(0, reqX - PAD);
+    int tileY = std::max(0, reqY - PAD);
+    int tileRight = std::min(fullW, reqX + reqW + PAD);
+    int tileBottom = std::min(fullH, reqY + reqH + PAD);
+    int tileW = std::max(1, tileRight - tileX);
+    int tileH = std::max(1, tileBottom - tileY);
+
+    const PageItem& item = m_activePages[pageIdx];
+    D2D1_SIZE_U size = D2D1::SizeU(tileW, tileH);
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)
+    );
+
+    if (item.is_blank_page) {
+        std::vector<uint32_t> whitePixels((size_t)tileW * tileH, 0xFFFFFFFF);
+        ApplyMultiplyHighlightsToPixelBuffer((BYTE*)whitePixels.data(), tileW * 4, tileX, tileY, tileW, tileH, fullW, fullH, item);
+        ID2D1Bitmap* pBitmap = nullptr;
+        if (SUCCEEDED(pRT->CreateBitmap(size, whitePixels.data(), tileW * 4, props, &pBitmap)) && pBitmap) {
+            if (it != m_d2dTileCache.end() && it->second.pBitmap) {
+                it->second.pBitmap->Release();
+            }
+            m_d2dTileCache[pageIdx] = { pBitmap, tileX, tileY, tileW, tileH, fullW, fullH, m_zoom };
+            outTileX = tileX; outTileY = tileY; outTileW = tileW; outTileH = tileH;
+            return pBitmap;
+        }
+        return nullptr;
+    }
+
+    FPDF_DOCUMENT doc = nullptr;
+    auto itDoc = m_docStore.find(item.source_file_id);
+    if (itDoc != m_docStore.end() && itDoc->second.doc) {
+        doc = itDoc->second.doc;
+    } else if (!m_docStore.empty()) {
+        doc = m_docStore.begin()->second.doc;
+    }
+    if (!doc) return nullptr;
+
+    int pageCount = FPDF_GetPageCount(doc);
+    int safeIdx = std::max(0, std::min(pageCount - 1, item.original_page_index));
+    FPDF_PAGE p = FPDF_LoadPage(doc, safeIdx);
+    if (!p) return nullptr;
+
+    EnsurePageRotation(p, item);
+
+    float realW = FPDF_GetPageWidthF(p);
+    float realH = FPDF_GetPageHeightF(p);
+    if (realW <= 1.0f) realW = (float)item.widthPt;
+    if (realH <= 1.0f) realH = (float)item.heightPt;
+
+    FPDF_BITMAP fpdfBmp = FPDFBitmap_Create(tileW, tileH, 0);
+    if (!fpdfBmp) {
+        FPDF_ClosePage(p);
+        return nullptr;
+    }
+    FPDFBitmap_FillRect(fpdfBmp, 0, 0, tileW, tileH, 0xFFFFFFFF);
+
+    float sx = (float)fullW / realW;
+    float sy = (float)fullH / realH;
+    FS_MATRIX mat = { sx, 0.0f, 0.0f, sy, (float)(-tileX), (float)(-tileY) };
+    FS_RECTF clip = { 0.0f, 0.0f, (float)tileW, (float)tileH };
+    FPDF_RenderPageBitmapWithMatrix(fpdfBmp, p, &mat, &clip, FPDF_ANNOT);
+
+    const void* buffer = FPDFBitmap_GetBuffer(fpdfBmp);
+    int stride = FPDFBitmap_GetStride(fpdfBmp);
+
+    // True Multiply blending directly on viewport-clipped tile bitmap pixels
+    ApplyMultiplyHighlightsToPixelBuffer((BYTE*)buffer, stride, tileX, tileY, tileW, tileH, fullW, fullH, item);
+
+    ID2D1Bitmap* pBitmap = nullptr;
+    HRESULT hr = pRT->CreateBitmap(size, buffer, stride, props, &pBitmap);
+
+    FPDFBitmap_Destroy(fpdfBmp);
+    FPDF_ClosePage(p);
+
+    if (SUCCEEDED(hr) && pBitmap) {
+        if (it != m_d2dTileCache.end() && it->second.pBitmap) {
+            it->second.pBitmap->Release();
+        }
+        m_d2dTileCache[pageIdx] = { pBitmap, tileX, tileY, tileW, tileH, fullW, fullH, m_zoom };
+        outTileX = tileX; outTileY = tileY; outTileW = tileW; outTileH = tileH;
         return pBitmap;
     }
     return nullptr;
@@ -2027,18 +2677,34 @@ void PDFApp::RenderAnnotationsToD2D(ID2D1RenderTarget* pRT, int pageIdx, float d
         pBrush->SetColor(color);
 
         if (a.type == ANNOT_HIGHLIGHT) {
-            float x1 = destX + a.rectX1 * scaleX;
-            float x2 = destX + a.rectX2 * scaleX;
-            float yTop = destY + (float)(ptH - a.rectY2) * scaleY;
-            float yBottom = destY + (float)(ptH - a.rectY1) * scaleY;
+            // Text/Rect highlights are rendered directly via true Multiply blend on the page pixel buffer
+            continue;
+        } else if (a.type == ANNOT_HIGHLIGHT_POLYGON && a.points.size() >= 3) {
+            if (pFactory) {
+                ID2D1PathGeometry* pPath = nullptr;
+                HRESULT hr = pFactory->CreatePathGeometry(&pPath);
+                if (SUCCEEDED(hr) && pPath) {
+                    ID2D1GeometrySink* pSink = nullptr;
+                    hr = pPath->Open(&pSink);
+                    if (SUCCEEDED(hr) && pSink) {
+                        pSink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                        float startX = destX + a.points[0].x * scaleX;
+                        float startY = destY + (float)(ptH - a.points[0].y) * scaleY;
+                        pSink->BeginFigure(D2D1::Point2F(startX, startY), D2D1_FIGURE_BEGIN_FILLED);
+                        for (size_t k = 1; k < a.points.size(); ++k) {
+                            float px = destX + a.points[k].x * scaleX;
+                            float py = destY + (float)(ptH - a.points[k].y) * scaleY;
+                            pSink->AddLine(D2D1::Point2F(px, py));
+                        }
+                        pSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        pSink->Close();
+                        pSink->Release();
 
-            D2D1_RECT_F r = D2D1::RectF(
-                std::min(x1, x2),
-                std::min(yTop, yBottom),
-                std::max(x1, x2),
-                std::max(yTop, yBottom)
-            );
-            pRT->FillRectangle(r, pBrush);
+                        pRT->FillGeometry(pPath, pBrush);
+                    }
+                    pPath->Release();
+                }
+            }
         } else if (a.type == ANNOT_INK && a.points.size() > 1) {
             float penW = a.strokeWidth * scaleX;
             if (penW < 1.0f) penW = 1.0f;
@@ -2075,7 +2741,7 @@ void PDFApp::RenderAnnotationsToD2D(ID2D1RenderTarget* pRT, int pageIdx, float d
     if (pBrush) pBrush->Release();
 }
 
-void PDFApp::RenderAnnotationsToGraphics(Gdiplus::Graphics& g, int pageIdx, int destW, int destH) {
+void PDFApp::RenderAnnotationsToGraphics(Gdiplus::Graphics& g, int pageIdx, int destW, int destH, bool includeHighlights) {
     if (pageIdx < 0 || pageIdx >= (int)m_activePages.size()) return;
     const PageItem& item = m_activePages[pageIdx];
     if (item.annotations.empty()) return;
@@ -2091,20 +2757,35 @@ void PDFApp::RenderAnnotationsToGraphics(Gdiplus::Graphics& g, int pageIdx, int 
         if (!a.is_active) continue;
 
         if (a.type == ANNOT_HIGHLIGHT) {
-            float x1 = (float)(a.rectX1 * scaleX);
-            float x2 = (float)(a.rectX2 * scaleX);
-            float yTop = (float)((ptH - a.rectY2) * scaleY);
-            float yBottom = (float)((ptH - a.rectY1) * scaleY);
-
-            float rX = std::min(x1, x2);
-            float rY = std::min(yTop, yBottom);
-            float rW = std::abs(x2 - x1);
-            float rH = std::abs(yBottom - yTop);
-
+            if (!includeHighlights) continue;
             BYTE alpha = (BYTE)std::clamp((int)(a.opacity * 255.0f), 10, 255);
             COLORREF c = (a.color != 0) ? a.color : RGB(255, 235, 59);
             Gdiplus::SolidBrush hlBrush(Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c)));
-            g.FillRectangle(&hlBrush, rX, rY, rW, rH);
+            if (!a.rects.empty()) {
+                for (const auto& rc : a.rects) {
+                    float x1 = (float)(rc.left * scaleX);
+                    float x2 = (float)(rc.right * scaleX);
+                    float yTop = (float)((ptH - rc.top) * scaleY);
+                    float yBottom = (float)((ptH - rc.bottom) * scaleY);
+                    g.FillRectangle(&hlBrush, std::min(x1, x2), std::min(yTop, yBottom), std::abs(x2 - x1), std::abs(yBottom - yTop));
+                }
+            } else {
+                float x1 = (float)(a.rectX1 * scaleX);
+                float x2 = (float)(a.rectX2 * scaleX);
+                float yTop = (float)((ptH - a.rectY2) * scaleY);
+                float yBottom = (float)((ptH - a.rectY1) * scaleY);
+                g.FillRectangle(&hlBrush, std::min(x1, x2), std::min(yTop, yBottom), std::abs(x2 - x1), std::abs(yBottom - yTop));
+            }
+        } else if (a.type == ANNOT_HIGHLIGHT_POLYGON && a.points.size() >= 3) {
+            BYTE alpha = (BYTE)std::clamp((int)(a.opacity * 255.0f), 10, 255);
+            COLORREF c = (a.color != 0) ? a.color : RGB(255, 235, 59);
+            Gdiplus::SolidBrush hlBrush(Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c)));
+            std::vector<Gdiplus::PointF> pts;
+            pts.reserve(a.points.size());
+            for (const auto& pt : a.points) {
+                pts.push_back(Gdiplus::PointF((float)(pt.x * scaleX), (float)((ptH - pt.y) * scaleY)));
+            }
+            g.FillPolygon(&hlBrush, pts.data(), (INT)pts.size(), Gdiplus::FillModeWinding);
         } else if (a.type == ANNOT_INK && a.points.size() > 1) {
             float penW = (float)(a.strokeWidth * scaleX);
             if (penW < 1.0f) penW = 1.0f;
@@ -2129,7 +2810,7 @@ void PDFApp::RenderAnnotationsToGraphics(Gdiplus::Graphics& g, int pageIdx, int 
     }
 }
 
-void PDFApp::RenderAnnotationsToDC(HDC hdc, int pageIdx, int destX, int destY, int destW, int destH) {
+void PDFApp::RenderAnnotationsToDC(HDC hdc, int pageIdx, int destX, int destY, int destW, int destH, bool includeHighlights) {
     if (pageIdx < 0 || pageIdx >= (int)m_activePages.size()) return;
     const PageItem& item = m_activePages[pageIdx];
     if (item.annotations.empty()) return;
@@ -2137,7 +2818,7 @@ void PDFApp::RenderAnnotationsToDC(HDC hdc, int pageIdx, int destX, int destY, i
     Gdiplus::Graphics g(hdc);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.TranslateTransform((float)destX, (float)destY);
-    RenderAnnotationsToGraphics(g, pageIdx, destW, destH);
+    RenderAnnotationsToGraphics(g, pageIdx, destW, destH, includeHighlights);
 }
 
 void PDFApp::RenderPageToDC(HDC hdc, int pageIdx, int destX, int destY, int destW, int destH, bool forPrinting) {
@@ -2166,6 +2847,7 @@ void PDFApp::RenderPageToDC(HDC hdc, int pageIdx, int destX, int destY, int dest
             int safeIdx = std::max(0, std::min(pageCount - 1, item.original_page_index));
             FPDF_PAGE p = FPDF_LoadPage(doc, safeIdx);
             if (p) {
+                EnsurePageRotation(p, item);
                 FPDF_RenderPage(hdc, p, destX, destY, destW, destH, 0, FPDF_PRINTING | FPDF_ANNOT);
                 FPDF_ClosePage(p);
             }
@@ -2252,7 +2934,12 @@ void PDFApp::RenderPageToDC(HDC hdc, int pageIdx, int destX, int destY, int dest
 
                         FPDF_BITMAP bmp = FPDFBitmap_Create(destW, destH, 0);
                         FPDFBitmap_FillRect(bmp, 0, 0, destW, destH, 0xFFFFFFFF);
+                        EnsurePageRotation(p, item);
                         FPDF_RenderPageBitmap(bmp, p, 0, 0, destW, destH, 0, FPDF_ANNOT);
+
+                        const void* buffer = FPDFBitmap_GetBuffer(bmp);
+                        int bmpStride = FPDFBitmap_GetStride(bmp);
+                        ApplyMultiplyHighlightsToPixelBuffer((BYTE*)buffer, bmpStride, 0, 0, destW, destH, destW, destH, item);
 
                         BITMAPINFO bmi = { 0 };
                         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -2262,7 +2949,6 @@ void PDFApp::RenderPageToDC(HDC hdc, int pageIdx, int destX, int destY, int dest
                         bmi.bmiHeader.biBitCount = 32;
                         bmi.bmiHeader.biCompression = BI_RGB;
 
-                        const void* buffer = FPDFBitmap_GetBuffer(bmp);
                         StretchDIBits(cacheDC, 0, 0, destW, destH,
                             0, 0, destW, destH,
                             buffer, &bmi, DIB_RGB_COLORS, SRCCOPY);
@@ -2344,7 +3030,7 @@ void PDFApp::RenderPageToDC(HDC hdc, int pageIdx, int destX, int destY, int dest
         Gdiplus::Graphics g(&gdiBmp);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
-        RenderAnnotationsToGraphics(g, pageIdx, destW, destH);
+        RenderAnnotationsToGraphics(g, pageIdx, destW, destH, item.is_blank_page);
 
         // AlphaBlend to screen
         HDC annotDC = CreateCompatibleDC(hdc);
@@ -2408,9 +3094,28 @@ void PDFApp::RenderThumbnailToDC(HDC hdc, int pageIdx, int destX, int destY, int
         return;
     }
 
+    EnsurePageRotation(p, item);
+
+    // Sync exact page dimensions using FPDF_GetPageWidthF / FPDF_GetPageHeightF
+    double realW = (double)FPDF_GetPageWidthF(p);
+    double realH = (double)FPDF_GetPageHeightF(p);
+    if (realW > 1.0 && realH > 1.0 && (std::abs(realW - item.widthPt) > 1.0 || std::abs(realH - item.heightPt) > 1.0)) {
+        PageItem& nonConstItem = m_activePages[pageIdx];
+        nonConstItem.widthPt = realW;
+        nonConstItem.heightPt = realH;
+        if (pageIdx < (int)m_pages.size()) {
+            m_pages[pageIdx].widthPt = realW;
+            m_pages[pageIdx].heightPt = realH;
+        }
+    }
+
     FPDF_BITMAP bmp = FPDFBitmap_Create(destW, destH, 0);
     FPDFBitmap_FillRect(bmp, 0, 0, destW, destH, 0xFFFFFFFF);
     FPDF_RenderPageBitmap(bmp, p, 0, 0, destW, destH, 0, FPDF_ANNOT);
+
+    const void* buffer = FPDFBitmap_GetBuffer(bmp);
+    int stride = FPDFBitmap_GetStride(bmp);
+    ApplyMultiplyHighlightsToPixelBuffer((BYTE*)buffer, stride, 0, 0, destW, destH, destW, destH, item);
 
     BITMAPINFO bmi = { 0 };
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -2420,7 +3125,6 @@ void PDFApp::RenderThumbnailToDC(HDC hdc, int pageIdx, int destX, int destY, int
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    const void* buffer = FPDFBitmap_GetBuffer(bmp);
     StretchDIBits(hdc, destX, destY, destW, destH,
         0, 0, destW, destH,
         buffer, &bmi, DIB_RGB_COLORS, SRCCOPY);
@@ -2428,8 +3132,8 @@ void PDFApp::RenderThumbnailToDC(HDC hdc, int pageIdx, int destX, int destY, int
     FPDFBitmap_Destroy(bmp);
     FPDF_ClosePage(p);
 
-    // Overlay in-memory annotations on thumbnail
-    RenderAnnotationsToDC(hdc, pageIdx, destX, destY, destW, destH);
+    // Overlay remaining non-rectangular annotations (free-form polygon / ink) on thumbnail
+    RenderAnnotationsToDC(hdc, pageIdx, destX, destY, destW, destH, false);
 }
 
 static float DistanceSqPointToSegment(float px, float py, float x1, float y1, float x2, float y2) {
@@ -2448,6 +3152,22 @@ static float DistanceSqPointToSegment(float px, float py, float x1, float y1, fl
     float ex = px - projX;
     float ey = py - projY;
     return ex * ex + ey * ey;
+}
+
+static bool PointInPolygon(float px, float py, const std::vector<POINTFLOAT>& poly, int pageDisplayX, int pageDisplayY, double scaleX, double scaleY, double ptH) {
+    bool inside = false;
+    size_t n = poly.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        float xi = (float)(pageDisplayX + poly[i].x * scaleX);
+        float yi = (float)(pageDisplayY + (ptH - poly[i].y) * scaleY);
+        float xj = (float)(pageDisplayX + poly[j].x * scaleX);
+        float yj = (float)(pageDisplayY + (ptH - poly[j].y) * scaleY);
+        if (((yi > py) != (yj > py)) &&
+            (px < (xj - xi) * (py - yi) / ((yj - yi) != 0.0f ? (yj - yi) : 0.0001f) + xi)) {
+            inside = !inside;
+        }
+    }
+    return inside;
 }
 
 bool PDFApp::EraseAnnotationAt(int pageIdx, int screenX, int screenY, int pageDisplayX, int pageDisplayY, int pageDisplayW, int pageDisplayH, bool recordUndo) {
@@ -2486,19 +3206,46 @@ bool PDFApp::EraseAnnotationAt(int pageIdx, int screenX, int screenY, int pageDi
                     break;
                 }
             }
-        } else if (a.type == ANNOT_HIGHLIGHT) {
-            float x1 = (float)(pageDisplayX + a.rectX1 * scaleX);
-            float x2 = (float)(pageDisplayX + a.rectX2 * scaleX);
-            float yTop = (float)(pageDisplayY + (ptH - a.rectY2) * scaleY);
-            float yBottom = (float)(pageDisplayY + (ptH - a.rectY1) * scaleY);
-
-            float rLeft = std::min(x1, x2) - 8.0f;
-            float rRight = std::max(x1, x2) + 8.0f;
-            float rTop = std::min(yTop, yBottom) - 8.0f;
-            float rBottom = std::max(yTop, yBottom) + 8.0f;
-
-            if (screenX >= rLeft && screenX <= rRight && screenY >= rTop && screenY <= rBottom) {
+        } else if (a.type == ANNOT_HIGHLIGHT_POLYGON && a.points.size() >= 3) {
+            if (PointInPolygon((float)screenX, (float)screenY, a.points, pageDisplayX, pageDisplayY, scaleX, scaleY, ptH)) {
                 isHit = true;
+            } else {
+                float hitRadiusSq = 64.0f;
+                for (size_t k = 0; k < a.points.size(); ++k) {
+                    size_t nextK = (k + 1) % a.points.size();
+                    float sx1 = (float)(pageDisplayX + a.points[k].x * scaleX);
+                    float sy1 = (float)(pageDisplayY + (ptH - a.points[k].y) * scaleY);
+                    float sx2 = (float)(pageDisplayX + a.points[nextK].x * scaleX);
+                    float sy2 = (float)(pageDisplayY + (ptH - a.points[nextK].y) * scaleY);
+                    if (DistanceSqPointToSegment((float)screenX, (float)screenY, sx1, sy1, sx2, sy2) <= hitRadiusSq) {
+                        isHit = true;
+                        break;
+                    }
+                }
+            }
+        } else if (a.type == ANNOT_HIGHLIGHT) {
+            auto hitRect = [&](float rx1, float ry1, float rx2, float ry2) -> bool {
+                float x1 = (float)(pageDisplayX + rx1 * scaleX);
+                float x2 = (float)(pageDisplayX + rx2 * scaleX);
+                float yTop = (float)(pageDisplayY + (ptH - ry2) * scaleY);
+                float yBottom = (float)(pageDisplayY + (ptH - ry1) * scaleY);
+
+                float rLeft = std::min(x1, x2) - 8.0f;
+                float rRight = std::max(x1, x2) + 8.0f;
+                float rTop = std::min(yTop, yBottom) - 8.0f;
+                float rBottom = std::max(yTop, yBottom) + 8.0f;
+                return (screenX >= rLeft && screenX <= rRight && screenY >= rTop && screenY <= rBottom);
+            };
+
+            if (!a.rects.empty()) {
+                for (const auto& rc : a.rects) {
+                    if (hitRect(rc.left, rc.bottom, rc.right, rc.top)) {
+                        isHit = true;
+                        break;
+                    }
+                }
+            } else {
+                isHit = hitRect(a.rectX1, a.rectY1, a.rectX2, a.rectY2);
             }
         }
 
@@ -2512,13 +3259,23 @@ bool PDFApp::EraseAnnotationAt(int pageIdx, int screenX, int screenY, int pageDi
     }
 
     if (erasedAny) {
-        InvalidateAnnotCache(pageIdx); // DO NOT TOUCH Layer 1 Base PDF Cache!
+        InvalidatePageCache(pageIdx);
         if (m_hWndSidebar && m_sidebarVisible) {
             NavigationSidebar::InvalidatePageThumbnail(m_hWndSidebar, pageIdx);
         }
     }
 
     return erasedAny;
+}
+
+void PDFApp::SetHighlightEverywhere(bool val) {
+    m_highlightEverywhere = val;
+    SessionHistory::Instance().SetHighlightEverywhere(val);
+}
+
+void PDFApp::SetFreeFormHighlight(bool val) {
+    m_freeFormHighlight = val;
+    SessionHistory::Instance().SetFreeFormHighlight(val);
 }
 
 void PDFApp::ApplyHighlight(int pageIdx, float x1, float y1, float x2, float y2) {
@@ -2533,6 +3290,7 @@ void PDFApp::ApplyHighlight(int pageIdx, float x1, float y1, float x2, float y2)
     annot.rectY1 = std::min(y1, y2);
     annot.rectX2 = std::max(x1, x2);
     annot.rectY2 = std::max(y1, y2);
+    annot.rects.push_back({ annot.rectX1, annot.rectY2, annot.rectX2, annot.rectY1 });
     annot.color = m_highlightConfig.color;
     annot.strokeWidth = m_highlightConfig.strokeWidth;
     annot.opacity = m_highlightConfig.opacity;
@@ -2540,12 +3298,342 @@ void PDFApp::ApplyHighlight(int pageIdx, float x1, float y1, float x2, float y2)
 
     m_activePages[pageIdx].annotations.push_back(annot);
 
-    InvalidateAnnotCache(pageIdx); // Base PDF is NOT touched!
+    InvalidatePageCache(pageIdx);
     if (m_hWndSidebar && m_sidebarVisible) {
         NavigationSidebar::InvalidatePageThumbnail(m_hWndSidebar, pageIdx);
     }
     CommitStateAfterEdit();
     RefreshAllViews();
+}
+
+void PDFApp::ApplyHighlightRects(int pageIdx, const std::vector<FS_RECTF>& pdfVisualRects) {
+    if (!HasDocument() || pageIdx < 0 || pageIdx >= (int)m_activePages.size() || pdfVisualRects.empty()) return;
+
+    RecordStateBeforeEdit();
+
+    AnnotationItem annot;
+    annot.id = ++m_nextAnnotId;
+    annot.type = ANNOT_HIGHLIGHT;
+    annot.rects = pdfVisualRects;
+    annot.rectX1 = pdfVisualRects[0].left;
+    annot.rectY1 = pdfVisualRects[0].bottom;
+    annot.rectX2 = pdfVisualRects[0].right;
+    annot.rectY2 = pdfVisualRects[0].top;
+    for (const auto& r : pdfVisualRects) {
+        annot.rectX1 = std::min(annot.rectX1, std::min(r.left, r.right));
+        annot.rectY1 = std::min(annot.rectY1, std::min(r.bottom, r.top));
+        annot.rectX2 = std::max(annot.rectX2, std::max(r.left, r.right));
+        annot.rectY2 = std::max(annot.rectY2, std::max(r.bottom, r.top));
+    }
+    annot.color = m_highlightConfig.color;
+    annot.strokeWidth = m_highlightConfig.strokeWidth;
+    annot.opacity = m_highlightConfig.opacity;
+    annot.is_active = true;
+
+    m_activePages[pageIdx].annotations.push_back(annot);
+
+    InvalidatePageCache(pageIdx);
+    if (m_hWndSidebar && m_sidebarVisible) {
+        NavigationSidebar::InvalidatePageThumbnail(m_hWndSidebar, pageIdx);
+    }
+    CommitStateAfterEdit();
+    RefreshAllViews();
+}
+
+void PDFApp::ApplyFreeFormHighlight(int pageIdx, const std::vector<POINT>& screenPoints, int pageX, int pageY, int pageW, int pageH) {
+    if (!HasDocument() || pageIdx < 0 || pageIdx >= (int)m_activePages.size() || screenPoints.size() < 3) return;
+    if (pageW <= 0 || pageH <= 0) return;
+
+    RecordStateBeforeEdit();
+
+    double ptW = m_pages[pageIdx].widthPt;
+    double ptH = m_pages[pageIdx].heightPt;
+
+    AnnotationItem annot;
+    annot.id = ++m_nextAnnotId;
+    annot.type = ANNOT_HIGHLIGHT_POLYGON;
+    annot.color = m_highlightConfig.color;
+    annot.strokeWidth = m_highlightConfig.strokeWidth;
+    annot.opacity = m_highlightConfig.opacity;
+    annot.is_active = true;
+    annot.points.reserve(screenPoints.size());
+
+    for (const auto& pt : screenPoints) {
+        float relX = std::clamp((float)(pt.x - pageX), 0.0f, (float)pageW);
+        float relY = std::clamp((float)(pt.y - pageY), 0.0f, (float)pageH);
+        float pdfX = (float)(relX * (ptW / (double)pageW));
+        float pdfY = (float)(((double)pageH - relY) * (ptH / (double)pageH));
+        annot.points.push_back({ pdfX, pdfY });
+    }
+
+    m_activePages[pageIdx].annotations.push_back(annot);
+
+    InvalidateAnnotCache(pageIdx);
+    if (m_hWndSidebar && m_sidebarVisible) {
+        NavigationSidebar::InvalidatePageThumbnail(m_hWndSidebar, pageIdx);
+    }
+    CommitStateAfterEdit();
+    RefreshAllViews();
+}
+
+bool PDFApp::LoadPageForInteraction(int pageIdx, FPDF_PAGE& outPage, FPDF_TEXTPAGE& outTextPage) {
+    outPage = nullptr;
+    outTextPage = nullptr;
+    if (!HasDocument() || pageIdx < 0 || pageIdx >= (int)m_activePages.size()) return false;
+    const PageItem& item = m_activePages[pageIdx];
+    if (item.is_blank_page) return false;
+
+    FPDF_DOCUMENT doc = nullptr;
+    auto itDoc = m_docStore.find(item.source_file_id);
+    if (itDoc != m_docStore.end() && itDoc->second.doc) {
+        doc = itDoc->second.doc;
+    } else if (!m_docStore.empty()) {
+        doc = m_docStore.begin()->second.doc;
+    }
+    if (!doc) return false;
+
+    int pageCount = FPDF_GetPageCount(doc);
+    int safeIdx = std::max(0, std::min(pageCount - 1, item.original_page_index));
+    outPage = FPDF_LoadPage(doc, safeIdx);
+    if (!outPage) return false;
+
+    EnsurePageRotation(outPage, item);
+    outTextPage = FPDFText_LoadPage(outPage);
+    if (!outTextPage) {
+        FPDF_ClosePage(outPage);
+        outPage = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void PDFApp::ClosePageForInteraction(FPDF_PAGE page, FPDF_TEXTPAGE textPage) {
+    if (textPage) FPDFText_ClosePage(textPage);
+    if (page) FPDF_ClosePage(page);
+}
+
+bool PDFApp::ComputeTextHighlightRects(FPDF_PAGE page, FPDF_TEXTPAGE textPage, int pageIdx,
+    int startRelX, int startRelY, int curRelX, int curRelY, int pageW, int pageH,
+    int& inOutStartCharIdx, int& inOutLastValidEndCharIdx, std::vector<FS_RECTF>& outVisualRects) {
+    outVisualRects.clear();
+    if (!page || !textPage || pageIdx < 0 || pageIdx >= (int)m_activePages.size() || pageW <= 0 || pageH <= 0) {
+        return false;
+    }
+
+    const PageItem& item = m_activePages[pageIdx];
+    double ptW = item.widthPt;
+    double ptH = item.heightPt;
+    if (ptW <= 0.0 || ptH <= 0.0) return false;
+
+    if (inOutStartCharIdx < 0) {
+        double sx = 0.0, sy = 0.0;
+        if (FPDF_DeviceToPage(page, 0, 0, pageW, pageH, 0, startRelX, startRelY, &sx, &sy)) {
+            inOutStartCharIdx = FPDFText_GetCharIndexAtPos(textPage, sx, sy, 14.0, 14.0);
+            if (inOutStartCharIdx < 0) {
+                inOutStartCharIdx = FPDFText_GetCharIndexAtPos(textPage, sx, sy, 28.0, 18.0);
+            }
+        }
+    }
+
+    double cx = 0.0, cy = 0.0;
+    int endCharIdx = -1;
+    if (FPDF_DeviceToPage(page, 0, 0, pageW, pageH, 0, curRelX, curRelY, &cx, &cy)) {
+        endCharIdx = FPDFText_GetCharIndexAtPos(textPage, cx, cy, 14.0, 14.0);
+        if (endCharIdx < 0) {
+            endCharIdx = FPDFText_GetCharIndexAtPos(textPage, cx, cy, 28.0, 18.0);
+        }
+    }
+
+    if (inOutStartCharIdx < 0 && endCharIdx >= 0) {
+        inOutStartCharIdx = endCharIdx;
+    }
+    if (endCharIdx >= 0) {
+        inOutLastValidEndCharIdx = endCharIdx;
+    } else {
+        endCharIdx = inOutLastValidEndCharIdx;
+    }
+
+    if (inOutStartCharIdx < 0 || endCharIdx < 0) {
+        return false;
+    }
+
+    int idxA = std::min(inOutStartCharIdx, endCharIdx);
+    int idxB = std::max(inOutStartCharIdx, endCharIdx);
+    int count = idxB - idxA + 1;
+    int rectCount = FPDFText_CountRects(textPage, idxA, count);
+    if (rectCount <= 0) return false;
+
+    int vScaleW = std::max(1, (int)std::round(ptW * 100.0));
+    int vScaleH = std::max(1, (int)std::round(ptH * 100.0));
+
+    auto pdfBoxToVisual = [&](double l, double t, double rgt, double b, FS_RECTF& outV) -> bool {
+        int dx1 = 0, dy1 = 0, dx2 = 0, dy2 = 0;
+        if (!FPDF_PageToDevice(page, 0, 0, vScaleW, vScaleH, 0, l, t, &dx1, &dy1) ||
+            !FPDF_PageToDevice(page, 0, 0, vScaleW, vScaleH, 0, rgt, b, &dx2, &dy2)) {
+            return false;
+        }
+        float vx1 = (float)((double)dx1 / 100.0);
+        float vx2 = (float)((double)dx2 / 100.0);
+        float vy1 = (float)(ptH - (double)dy1 / 100.0);
+        float vy2 = (float)(ptH - (double)dy2 / 100.0);
+        outV.left = std::clamp(std::min(vx1, vx2), 0.0f, (float)ptW);
+        outV.right = std::clamp(std::max(vx1, vx2), 0.0f, (float)ptW);
+        outV.bottom = std::clamp(std::min(vy1, vy2), 0.0f, (float)ptH);
+        outV.top = std::clamp(std::max(vy1, vy2), 0.0f, (float)ptH);
+        return true;
+    };
+
+    // Build full line-height bands across characters on the lines around the selection
+    // using FPDFText_GetLooseCharBox + FPDFText_GetFontSize so even tiny punctuation ('.', '-')
+    // gets the exact uniform line height of the entire text line.
+    struct LineBand {
+        float bottom;
+        float top;
+    };
+    std::vector<LineBand> lineBands;
+    int totalPageChars = FPDFText_CountChars(textPage);
+    if (totalPageChars > 0) {
+        int scanStart = std::max(0, idxA - 80);
+        int scanEnd = std::min(totalPageChars - 1, idxB + 80);
+        for (int k = scanStart; k <= scanEnd; ++k) {
+            unsigned int ch = FPDFText_GetUnicode(textPage, k);
+            if (ch == '\r' || ch == '\n') continue;
+
+            FS_RECTF lr = { 0 };
+            FS_RECTF vLoose = { 0 };
+            bool gotLoose = FPDFText_GetLooseCharBox(textPage, k, &lr) &&
+                            pdfBoxToVisual(lr.left, lr.top, lr.right, lr.bottom, vLoose) &&
+                            (vLoose.top - vLoose.bottom > 0.5f);
+            if (!gotLoose) {
+                double ox = 0.0, oy = 0.0;
+                double fs = FPDFText_GetFontSize(textPage, k);
+                if (fs > 0.5 && FPDFText_GetCharOrigin(textPage, k, &ox, &oy)) {
+                    pdfBoxToVisual(ox, oy + fs * 0.90, ox + fs * 0.5, oy - fs * 0.25, vLoose);
+                    gotLoose = (vLoose.top - vLoose.bottom > 0.5f);
+                }
+            }
+            if (!gotLoose) continue;
+
+            // Also include tight CharBox vertical extremes in case stacked Vietnamese diacritics extend above loose box
+            double cbL = 0, cbR = 0, cbB = 0, cbT = 0;
+            FS_RECTF vTight = { 0 };
+            if (FPDFText_GetCharBox(textPage, k, &cbL, &cbR, &cbB, &cbT) &&
+                pdfBoxToVisual(cbL, cbT, cbR, cbB, vTight) &&
+                (vTight.top - vTight.bottom > 0.05f)) {
+                vLoose.top = std::max(vLoose.top, vTight.top);
+                vLoose.bottom = std::min(vLoose.bottom, vTight.bottom);
+            }
+
+            float midY = (vLoose.top + vLoose.bottom) * 0.5f;
+            float h = vLoose.top - vLoose.bottom;
+            bool matchedBand = false;
+            for (auto& band : lineBands) {
+                float bMid = (band.top + band.bottom) * 0.5f;
+                float bH = band.top - band.bottom;
+                float overlap = std::min(band.top, vLoose.top) - std::max(band.bottom, vLoose.bottom);
+                if (overlap > 0.35f * std::min(h, bH) || std::abs(bMid - midY) <= 0.4f * std::max(h, bH)) {
+                    band.bottom = std::min(band.bottom, vLoose.bottom);
+                    band.top = std::max(band.top, vLoose.top);
+                    matchedBand = true;
+                    break;
+                }
+            }
+            if (!matchedBand) {
+                lineBands.push_back({ vLoose.bottom, vLoose.top });
+            }
+        }
+    }
+
+    std::vector<FS_RECTF> rawRects;
+    rawRects.reserve(rectCount);
+    for (int r = 0; r < rectCount; ++r) {
+        double l = 0.0, t = 0.0, rgt = 0.0, b = 0.0;
+        if (FPDFText_GetRect(textPage, r, &l, &t, &rgt, &b)) {
+            FS_RECTF vRect;
+            if (pdfBoxToVisual(l, t, rgt, b, vRect) &&
+                vRect.right - vRect.left > 0.05f && vRect.top - vRect.bottom > 0.05f) {
+                // Normalize vertical bounds (bottom, top) to the full line band height
+                if (!lineBands.empty()) {
+                    float rMidY = (vRect.top + vRect.bottom) * 0.5f;
+                    int bestIdx = -1;
+                    float bestScore = 1e9f;
+                    for (int bi = 0; bi < (int)lineBands.size(); ++bi) {
+                        const auto& band = lineBands[bi];
+                        if (vRect.bottom >= band.bottom - 3.0f && vRect.top <= band.top + 3.0f) {
+                            float bMid = (band.top + band.bottom) * 0.5f;
+                            float dist = std::abs(rMidY - bMid);
+                            if (dist < bestScore) {
+                                bestScore = dist;
+                                bestIdx = bi;
+                            }
+                        }
+                    }
+                    if (bestIdx >= 0) {
+                        vRect.bottom = std::min(vRect.bottom, lineBands[bestIdx].bottom);
+                        vRect.top = std::max(vRect.top, lineBands[bestIdx].top);
+                    }
+                }
+                rawRects.push_back(vRect);
+            }
+        }
+    }
+
+    if (rawRects.empty()) return false;
+
+    // Sort visually top-to-bottom (top descending), then left-to-right (left ascending)
+    std::sort(rawRects.begin(), rawRects.end(), [](const FS_RECTF& a, const FS_RECTF& b) {
+        float midYA = (a.top + a.bottom) * 0.5f;
+        float midYB = (b.top + b.bottom) * 0.5f;
+        float tol = std::max(4.5f, 0.45f * std::max(a.top - a.bottom, b.top - b.bottom));
+        if (std::abs(midYA - midYB) > tol) {
+            return midYA > midYB; // Higher visual Y first (bottom-left origin)
+        }
+        return a.left < b.left;
+    });
+
+    // Group & merge adjacent glyphs/words/hyphens on the same text line into one continuous bar
+    std::vector<FS_RECTF> mergedLines;
+    mergedLines.reserve(rawRects.size());
+    for (const auto& r : rawRects) {
+        bool merged = false;
+        float rMidY = (r.top + r.bottom) * 0.5f;
+        float rH = r.top - r.bottom;
+        for (auto& m : mergedLines) {
+            float mMidY = (m.top + m.bottom) * 0.5f;
+            float mH = m.top - m.bottom;
+            float maxH = std::max(rH, mH);
+            float minH = std::min(rH, mH);
+            float overlapY = std::min(m.top, r.top) - std::max(m.bottom, r.bottom);
+            bool sameLineY = (overlapY > 0.25f * minH) || (std::abs(mMidY - rMidY) <= std::max(4.5f, 0.48f * maxH));
+            if (sameLineY) {
+                float gapX = std::max(m.left, r.left) - std::min(m.right, r.right);
+                if (gapX <= std::max(45.0f, 4.0f * maxH)) {
+                    m.left = std::min(m.left, r.left);
+                    m.right = std::max(m.right, r.right);
+                    m.bottom = std::min(m.bottom, r.bottom);
+                    m.top = std::max(m.top, r.top);
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        if (!merged) {
+            mergedLines.push_back(r);
+        }
+    }
+
+    // Keep left/right tight (±1pt) while adding uniform vertical padding around the full line height
+    // so Vietnamese diacritics (e.g. Ắ, Ự, Ỗ) and descenders are fully enclosed
+    outVisualRects.reserve(mergedLines.size());
+    for (auto m : mergedLines) {
+        m.left = std::max(0.0f, m.left - 1.0f);
+        m.right = std::min((float)ptW, m.right + 1.0f);
+        m.bottom = std::max(0.0f, m.bottom - 1.5f);
+        m.top = std::min((float)ptH, m.top + 1.5f);
+        outVisualRects.push_back(m);
+    }
+
+    return !outVisualRects.empty();
 }
 
 void PDFApp::ApplyInkPath(int pageIdx, const std::vector<POINT>& screenPoints, int pageX, int pageY, int pageW, int pageH) {
@@ -2959,7 +4047,11 @@ struct GhostPopupData {
     HFONT hFontSub;
     HFONT hFontBold;
     bool isDark;
-    HWND hBtnAction;
+    RECT btnRect;
+    bool btnHover;
+    bool btnPressed;
+    bool trackingMouse;
+    int durationMs;
 };
 
 static HWND s_hGhostWnd = NULL;
@@ -2971,6 +4063,14 @@ static LRESULT CALLBACK GhostMouseHookProc(int nCode, WPARAM wParam, LPARAM lPar
         if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN ||
             wParam == WM_NCLBUTTONDOWN || wParam == WM_NCRBUTTONDOWN) {
             MOUSEHOOKSTRUCT* mhs = (MOUSEHOOKSTRUCT*)lParam;
+            // Allow clicking Maximize/Restore or Caption titlebar without dismissing the Ghost Popup
+            if (wParam == WM_NCLBUTTONDOWN &&
+                (mhs->wHitTestCode == HTMAXBUTTON || mhs->wHitTestCode == HTCAPTION)) {
+                return CallNextHookEx(s_hGhostHook, nCode, wParam, lParam);
+            }
+            if (mhs->hwnd == s_hGhostWnd || IsChild(s_hGhostWnd, mhs->hwnd)) {
+                return CallNextHookEx(s_hGhostHook, nCode, wParam, lParam);
+            }
             RECT rc;
             GetWindowRect(s_hGhostWnd, &rc);
             if (!PtInRect(&rc, mhs->pt)) {
@@ -3014,13 +4114,98 @@ static LRESULT CALLBACK GhostPopupWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             int btnH = 28;
             int btnX = clientW - btnW - 14;
             int btnY = (clientH - btnH) / 2;
-            d->hBtnAction = CreateWindowW(L"BUTTON", d->actionText.c_str(),
-                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                btnX, btnY, btnW, btnH,
-                hWnd, (HMENU)201, cs->hInstance, NULL);
+            d->btnRect = { btnX, btnY, btnX + btnW, btnY + btnH };
+        } else if (d) {
+            d->btnRect = { 0, 0, 0, 0 };
         }
 
-        SetTimer(hWnd, 9901, 5000, NULL);
+        int timerMs = (d && d->durationMs > 0) ? d->durationMs : 5000;
+        SetTimer(hWnd, 9901, (UINT)timerMs, NULL);
+        return 0;
+    }
+
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+
+    case WM_SETCURSOR: {
+        if (d && d->hasAction && LOWORD(lParam) == HTCLIENT) {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hWnd, &pt);
+            if (PtInRect(&d->btnRect, pt)) {
+                SetCursor(LoadCursor(NULL, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
+    }
+
+    case WM_MOUSEMOVE: {
+        if (d && d->hasAction) {
+            if (!d->trackingMouse) {
+                TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hWnd, 0 };
+                if (TrackMouseEvent(&tme)) {
+                    d->trackingMouse = true;
+                }
+            }
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            bool hoverNow = PtInRect(&d->btnRect, pt) != FALSE;
+            if (hoverNow != d->btnHover) {
+                d->btnHover = hoverNow;
+                InvalidateRect(hWnd, &d->btnRect, FALSE);
+            }
+        }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE: {
+        if (d) {
+            d->trackingMouse = false;
+            if (d->btnHover) {
+                d->btnHover = false;
+                InvalidateRect(hWnd, &d->btnRect, FALSE);
+            }
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        if (d && d->hasAction) {
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            if (PtInRect(&d->btnRect, pt)) {
+                d->btnPressed = true;
+                SetCapture(hWnd);
+                InvalidateRect(hWnd, &d->btnRect, FALSE);
+            }
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        if (d && d->hasAction && d->btnPressed) {
+            bool wasPressed = d->btnPressed;
+            d->btnPressed = false;
+            if (GetCapture() == hWnd) {
+                ReleaseCapture();
+            }
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            if (wasPressed && PtInRect(&d->btnRect, pt)) {
+                auto fn = d->onAction;
+                s_hGhostWnd = NULL;
+                DestroyWindow(hWnd);
+                if (fn) fn();
+                return 0;
+            }
+            InvalidateRect(hWnd, &d->btnRect, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED: {
+        if (d && d->btnPressed && (HWND)lParam != hWnd) {
+            d->btnPressed = false;
+            InvalidateRect(hWnd, &d->btnRect, FALSE);
+        }
         return 0;
     }
 
@@ -3037,43 +4222,10 @@ static LRESULT CALLBACK GhostPopupWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
         int id = LOWORD(wParam);
         if (id == 201 && d) {
             auto fn = d->onAction;
+            s_hGhostWnd = NULL;
             DestroyWindow(hWnd);
             if (fn) fn();
             return 0;
-        }
-        break;
-    }
-
-    case WM_DRAWITEM: {
-        LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lParam;
-        if (dis && dis->CtlID == 201 && d) {
-            bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
-
-            COLORREF popBg = d->isDark ? RGB(30, 30, 32) : RGB(244, 244, 245);
-            HBRUSH hPopBg = CreateSolidBrush(popBg);
-            FillRect(dis->hDC, &dis->rcItem, hPopBg);
-            DeleteObject(hPopBg);
-
-            COLORREF btnBg = isPressed ? RGB(29, 78, 216) : RGB(37, 99, 235);
-            COLORREF borderCol = isPressed ? RGB(29, 78, 216) : RGB(59, 130, 246);
-            COLORREF textCol = RGB(255, 255, 255);
-
-            HBRUSH hBr = CreateSolidBrush(btnBg);
-            HPEN hPen = CreatePen(PS_SOLID, 1, borderCol);
-            HBRUSH hOldBr = (HBRUSH)SelectObject(dis->hDC, hBr);
-            HPEN hOldPen = (HPEN)SelectObject(dis->hDC, hPen);
-            RoundRect(dis->hDC, dis->rcItem.left, dis->rcItem.top, dis->rcItem.right, dis->rcItem.bottom, 6, 6);
-            SelectObject(dis->hDC, hOldBr);
-            SelectObject(dis->hDC, hOldPen);
-            DeleteObject(hBr);
-            DeleteObject(hPen);
-
-            SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, textCol);
-            HFONT hOldF = (HFONT)SelectObject(dis->hDC, d->hFontBold);
-            DrawTextW(dis->hDC, d->actionText.c_str(), -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(dis->hDC, hOldF);
-            return TRUE;
         }
         break;
     }
@@ -3131,6 +4283,26 @@ static LRESULT CALLBACK GhostPopupWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
 
                 SelectObject(hdc, hOldFont);
             }
+
+            if (d->hasAction) {
+                COLORREF btnBg = d->btnPressed ? RGB(29, 78, 216) : (d->btnHover ? RGB(59, 130, 246) : RGB(37, 99, 235));
+                COLORREF borderCol = d->btnPressed ? RGB(29, 78, 216) : RGB(59, 130, 246);
+
+                HBRUSH hBtnBr = CreateSolidBrush(btnBg);
+                HPEN hBtnPen = CreatePen(PS_SOLID, 1, borderCol);
+                HBRUSH hOldBtnBr = (HBRUSH)SelectObject(hdc, hBtnBr);
+                HPEN hOldBtnPen = (HPEN)SelectObject(hdc, hBtnPen);
+                RoundRect(hdc, d->btnRect.left, d->btnRect.top, d->btnRect.right, d->btnRect.bottom, 6, 6);
+                SelectObject(hdc, hOldBtnBr);
+                SelectObject(hdc, hOldBtnPen);
+                DeleteObject(hBtnBr);
+                DeleteObject(hBtnPen);
+
+                SetTextColor(hdc, RGB(255, 255, 255));
+                HFONT hOldBtnFont = (HFONT)SelectObject(hdc, d->hFontBold);
+                DrawTextW(hdc, d->actionText.c_str(), -1, &d->btnRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(hdc, hOldBtnFont);
+            }
         }
 
         EndPaint(hWnd, &ps);
@@ -3156,6 +4328,10 @@ static LRESULT CALLBACK GhostPopupWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
+bool PDFApp::IsGhostPopupWindow(HWND hWnd) const {
+    return hWnd && s_hGhostWnd && IsWindow(s_hGhostWnd) && (hWnd == s_hGhostWnd || IsChild(s_hGhostWnd, hWnd));
+}
+
 void PDFApp::DismissGhostPopup() {
     if (s_hGhostWnd && IsWindow(s_hGhostWnd)) {
         HWND old = s_hGhostWnd;
@@ -3164,7 +4340,37 @@ void PDFApp::DismissGhostPopup() {
     }
 }
 
-void PDFApp::ShowGhostPopup(const std::wstring& message, const std::wstring& subMessage, bool hasAction, const std::wstring& actionText, std::function<void()> onAction) {
+void PDFApp::RepositionGhostPopup() {
+    if (!s_hGhostWnd || !IsWindow(s_hGhostWnd) || !m_hWndMain || !IsWindow(m_hWndMain) || IsIconic(m_hWndMain)) {
+        return;
+    }
+    RECT rcPopup;
+    GetWindowRect(s_hGhostWnd, &rcPopup);
+    int popupW = rcPopup.right - rcPopup.left;
+    int popupH = rcPopup.bottom - rcPopup.top;
+
+    RECT rcMain;
+    GetClientRect(m_hWndMain, &rcMain);
+    POINT ptBottomRight = { rcMain.right - 24, rcMain.bottom - 24 };
+    ClientToScreen(m_hWndMain, &ptBottomRight);
+
+    int posX = ptBottomRight.x - popupW;
+    int posY = ptBottomRight.y - popupH;
+
+    HMONITOR hMon = MonitorFromWindow(m_hWndMain, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(MONITORINFO) };
+    if (GetMonitorInfoW(hMon, &mi)) {
+        if (posX + popupW > mi.rcWork.right - 12) posX = mi.rcWork.right - 12 - popupW;
+        if (posY + popupH > mi.rcWork.bottom - 12) posY = mi.rcWork.bottom - 12 - popupH;
+        if (posX < mi.rcWork.left + 12) posX = mi.rcWork.left + 12;
+        if (posY < mi.rcWork.top + 12) posY = mi.rcWork.top + 12;
+    }
+
+    SetWindowPos(s_hGhostWnd, HWND_TOP, posX, posY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    InvalidateRect(s_hGhostWnd, NULL, FALSE);
+}
+
+void PDFApp::ShowGhostPopup(const std::wstring& message, const std::wstring& subMessage, bool hasAction, const std::wstring& actionText, std::function<void()> onAction, int durationMs) {
     if (!m_hWndMain || !IsWindow(m_hWndMain) || IsIconic(m_hWndMain) || GetForegroundWindow() != m_hWndMain) {
         DismissGhostPopup();
         return;
@@ -3194,7 +4400,11 @@ void PDFApp::ShowGhostPopup(const std::wstring& message, const std::wstring& sub
     s_pGhostData->hFontSub = NULL;
     s_pGhostData->hFontBold = NULL;
     s_pGhostData->isDark = IsDarkMode();
-    s_pGhostData->hBtnAction = NULL;
+    s_pGhostData->btnRect = { 0, 0, 0, 0 };
+    s_pGhostData->btnHover = false;
+    s_pGhostData->btnPressed = false;
+    s_pGhostData->trackingMouse = false;
+    s_pGhostData->durationMs = (durationMs > 0) ? durationMs : 5000;
 
     HDC hdc = GetDC(m_hWndMain);
     HFONT hMeasureFont = CreateFontW(14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
@@ -3243,6 +4453,7 @@ void PDFApp::ShowGhostPopup(const std::wstring& message, const std::wstring& sub
     if (s_hGhostWnd) {
         DWORD cornerPref = 3; // DWMWCP_ROUNDSMALL
         DwmSetWindowAttribute(s_hGhostWnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
+        SetWindowPos(s_hGhostWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         s_hGhostHook = SetWindowsHookExW(WH_MOUSE, GhostMouseHookProc, NULL, GetCurrentThreadId());
     }
 }
