@@ -77,6 +77,128 @@ static void VisualPtToPdfUserSpace(FPDF_PAGE p, double ptW, double ptH, float vx
     }
 }
 
+static void PdfUserSpaceToVisualPt(FPDF_PAGE p, double ptW, double ptH, float px, float py, float& outVx, float& outVy) {
+    int vScaleW = std::max(1, (int)std::round(ptW * 100.0));
+    int vScaleH = std::max(1, (int)std::round(ptH * 100.0));
+    int devX = 0, devY = 0;
+    if (FPDF_PageToDevice(p, 0, 0, vScaleW, vScaleH, 0, (double)px, (double)py, &devX, &devY)) {
+        outVx = (float)((double)devX / 100.0);
+        outVy = (float)(ptH - (double)devY / 100.0);
+    } else {
+        outVx = px;
+        outVy = py;
+    }
+}
+
+static void LoadHighlightAnnotationsFromPage(FPDF_DOCUMENT doc, int pageIdx, PageItem& item, int& nextAnnotId) {
+    if (!doc || pageIdx < 0) return;
+    FPDF_PAGE p = FPDF_LoadPage(doc, pageIdx);
+    if (!p) return;
+
+    int annotCount = FPDFPage_GetAnnotCount(p);
+    if (annotCount <= 0) {
+        FPDF_ClosePage(p);
+        return;
+    }
+
+    double ptW = FPDF_GetPageWidthF(p);
+    double ptH = FPDF_GetPageHeightF(p);
+    if (ptW <= 0.0) ptW = item.widthPt;
+    if (ptH <= 0.0) ptH = item.heightPt;
+
+    std::vector<AnnotationItem> loaded;
+    for (int idx = annotCount - 1; idx >= 0; --idx) {
+        FPDF_ANNOTATION annot = FPDFPage_GetAnnot(p, idx);
+        if (!annot) continue;
+
+        if (FPDFAnnot_GetSubtype(annot) == FPDF_ANNOT_HIGHLIGHT) {
+            int flags = FPDFAnnot_GetFlags(annot);
+            if ((flags & FPDF_ANNOT_FLAG_HIDDEN) || (flags & FPDF_ANNOT_FLAG_NOVIEW)) {
+                FPDFPage_CloseAnnot(annot);
+                continue;
+            }
+
+            unsigned int r = 255, g = 235, b = 59, a = 102;
+            if (!FPDFAnnot_GetColor(annot, FPDFANNOT_COLORTYPE_Color, &r, &g, &b, &a)) {
+                int objCount = FPDFAnnot_GetObjectCount(annot);
+                for (int oi = 0; oi < objCount; ++oi) {
+                    FPDF_PAGEOBJECT obj = FPDFAnnot_GetObject(annot, oi);
+                    if (obj && FPDFPageObj_GetFillColor(obj, &r, &g, &b, &a)) {
+                        break;
+                    }
+                }
+            }
+            if (a == 0) a = 102;
+
+            AnnotationItem itemAnnot;
+            itemAnnot.id = ++nextAnnotId;
+            itemAnnot.type = ANNOT_HIGHLIGHT;
+            itemAnnot.color = RGB((BYTE)r, (BYTE)g, (BYTE)b);
+            itemAnnot.opacity = std::clamp((float)a / 255.0f, 0.1f, 1.0f);
+            itemAnnot.is_active = true;
+
+            auto addPdfBox = [&](float px1, float py1, float px2, float py2) {
+                float vx1, vy1, vx2, vy2;
+                PdfUserSpaceToVisualPt(p, ptW, ptH, px1, py1, vx1, vy1);
+                PdfUserSpaceToVisualPt(p, ptW, ptH, px2, py2, vx2, vy2);
+                float left = std::min(vx1, vx2);
+                float right = std::max(vx1, vx2);
+                float bottom = std::min(vy1, vy2);
+                float top = std::max(vy1, vy2);
+                if (right > left && top > bottom) {
+                    itemAnnot.rects.push_back({ left, top, right, bottom });
+                }
+            };
+
+            size_t qpCount = FPDFAnnot_CountAttachmentPoints(annot);
+            for (size_t q = 0; q < qpCount; ++q) {
+                FS_QUADPOINTSF quad = {};
+                if (FPDFAnnot_GetAttachmentPoints(annot, q, &quad)) {
+                    float px1 = std::min({ quad.x1, quad.x2, quad.x3, quad.x4 });
+                    float px2 = std::max({ quad.x1, quad.x2, quad.x3, quad.x4 });
+                    float py1 = std::min({ quad.y1, quad.y2, quad.y3, quad.y4 });
+                    float py2 = std::max({ quad.y1, quad.y2, quad.y3, quad.y4 });
+                    addPdfBox(px1, py1, px2, py2);
+                }
+            }
+
+            if (itemAnnot.rects.empty()) {
+                FS_RECTF rect = {};
+                if (FPDFAnnot_GetRect(annot, &rect)) {
+                    addPdfBox(rect.left, rect.bottom, rect.right, rect.top);
+                }
+            }
+
+            FPDFPage_CloseAnnot(annot);
+
+            if (!itemAnnot.rects.empty()) {
+                itemAnnot.rectX1 = itemAnnot.rects[0].left;
+                itemAnnot.rectY1 = itemAnnot.rects[0].bottom;
+                itemAnnot.rectX2 = itemAnnot.rects[0].right;
+                itemAnnot.rectY2 = itemAnnot.rects[0].top;
+                for (const auto& rc : itemAnnot.rects) {
+                    itemAnnot.rectX1 = std::min(itemAnnot.rectX1, rc.left);
+                    itemAnnot.rectY1 = std::min(itemAnnot.rectY1, rc.bottom);
+                    itemAnnot.rectX2 = std::max(itemAnnot.rectX2, rc.right);
+                    itemAnnot.rectY2 = std::max(itemAnnot.rectY2, rc.top);
+                }
+                loaded.push_back(std::move(itemAnnot));
+                // Remove from in-memory source page so it is rendered once via Multiply
+                // and can be erased/undone/redone/saved cleanly.
+                FPDFPage_RemoveAnnot(p, idx);
+            }
+        } else {
+            FPDFPage_CloseAnnot(annot);
+        }
+    }
+
+    for (auto it = loaded.rbegin(); it != loaded.rend(); ++it) {
+        item.annotations.push_back(std::move(*it));
+    }
+
+    FPDF_ClosePage(p);
+}
+
 static void WriteAnnotationsToPdfPage(FPDF_PAGE p, const PageItem& item) {
     if (!p || item.annotations.empty()) {
         if (p && item.is_blank_page) FPDFPage_GenerateContent(p);
@@ -115,12 +237,6 @@ static void WriteAnnotationsToPdfPage(FPDF_PAGE p, const PageItem& item) {
                 minX = std::min(minX, rx1); minY = std::min(minY, ry1);
                 maxX = std::max(maxX, rx2); maxY = std::max(maxY, ry2);
                 pdfRects.push_back({ rx1, ry2, rx2, ry1 });
-                FPDF_PAGEOBJECT rObj = FPDFPageObj_CreateNewRect(rx1, ry1, rx2 - rx1, ry2 - ry1);
-                if (rObj) {
-                    FPDFPageObj_SetFillColor(rObj, r, gVal, b, (int)(alpha * 0.7f));
-                    FPDFPath_SetDrawMode(rObj, FPDF_FILLMODE_ALTERNATE, 0);
-                    FPDFPage_InsertObject(p, rObj);
-                }
             }
             FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(p, FPDF_ANNOT_HIGHLIGHT);
             if (annot && !pdfRects.empty()) {
@@ -149,7 +265,10 @@ static void WriteAnnotationsToPdfPage(FPDF_PAGE p, const PageItem& item) {
                 FPDFPath_Close(path);
                 FPDFPageObj_SetFillColor(path, r, gVal, b, alpha);
                 FPDFPath_SetDrawMode(path, FPDF_FILLMODE_WINDING, 0);
-                FPDFPage_InsertObject(p, path);
+                FPDFPageObj_SetBlendMode(path, "Multiply");
+                if (!FPDFPage_InsertObjectAtIndex(p, path, 0)) {
+                    FPDFPage_InsertObject(p, path);
+                }
             }
         } else if (a.type == ANNOT_INK && a.points.size() > 1) {
             float sx0, sy0;
@@ -873,6 +992,7 @@ bool PDFApp::OpenDocument(const std::wstring& filePath) {
             item.widthPt = 595.28;
             item.heightPt = 841.89;
         }
+        LoadHighlightAnnotationsFromPage(doc, i, item, m_nextAnnotId);
         m_activePages.push_back(item);
     }
 
@@ -1079,6 +1199,7 @@ bool PDFApp::SaveDocument(const std::wstring& filePath) {
             item.widthPt = 595.28;
             item.heightPt = 841.89;
         }
+        LoadHighlightAnnotationsFromPage(newDoc, i, item, m_nextAnnotId);
         m_activePages.push_back(item);
     }
 
@@ -1276,6 +1397,7 @@ void PDFApp::AppendPdfFiles() {
                     item.widthPt = 595.28;
                     item.heightPt = 841.89;
                 }
+                LoadHighlightAnnotationsFromPage(srcDoc, i, item, m_nextAnnotId);
                 m_activePages.push_back(item);
             }
             totalAppendedPages += srcCount;
