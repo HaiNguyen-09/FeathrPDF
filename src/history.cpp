@@ -91,7 +91,13 @@ void SessionHistory::Load() {
                 currentItem.filePath.find(L'\\') != std::wstring::npos || 
                 currentItem.filePath.find(L'/') != std::wstring::npos) {
                 if (currentItem.lastPage < 1) currentItem.lastPage = 1;
-                if (currentItem.zoom < 0.25f || currentItem.zoom > 6.0f) currentItem.zoom = 1.0f;
+                if (!(currentItem.zoom >= SESSION_ZOOM_MIN)) {
+                    currentItem.zoom = 1.0f;
+                } else if (currentItem.zoom > SESSION_ZOOM_MAX) {
+                    currentItem.zoom = SESSION_ZOOM_MAX;
+                }
+                if (currentItem.scrollX < 0) currentItem.scrollX = 0;
+                if (currentItem.scrollY < 0) currentItem.scrollY = 0;
                 m_items.push_back(currentItem);
             }
         }
@@ -148,6 +154,8 @@ void SessionHistory::Load() {
                     try { currentItem.lastPage = std::stoi(val); } catch (...) {}
                 } else if (_stricmp(key.c_str(), "ScrollY") == 0) {
                     try { currentItem.scrollY = std::stoi(val); } catch (...) {}
+                } else if (_stricmp(key.c_str(), "ScrollX") == 0) {
+                    try { currentItem.scrollX = std::stoi(val); } catch (...) {}
                 } else if (_stricmp(key.c_str(), "Zoom") == 0) {
                     try { currentItem.zoom = std::stof(val); } catch (...) {}
                 } else if (_stricmp(key.c_str(), "Timestamp") == 0) {
@@ -206,6 +214,7 @@ void SessionHistory::Save() {
         file << "[" << utf8Path << "]\n";
         file << "Path = \"" << utf8Path << "\"\n";
         file << "LastPage = " << item.lastPage << "\n";
+        file << "ScrollX = " << item.scrollX << "\n";
         file << "ScrollY = " << item.scrollY << "\n";
         file << "Zoom = " << std::fixed << std::setprecision(4) << item.zoom << "\n";
         file << "Timestamp = " << item.timestamp << "\n\n";
@@ -227,7 +236,7 @@ bool SessionHistory::GetSession(const std::wstring& filePath, SessionItem& outIt
     return false;
 }
 
-void SessionHistory::SaveSession(const std::wstring& filePath, int lastPage, int scrollY, float zoom) {
+void SessionHistory::SaveSession(const std::wstring& filePath, int lastPage, int scrollX, int scrollY, float zoom) {
     std::wstring norm = NormalizePath(filePath);
     if (norm.empty()) return;
 
@@ -261,8 +270,13 @@ void SessionHistory::SaveSession(const std::wstring& filePath, int lastPage, int
     SessionItem newItem;
     newItem.filePath = norm;
     newItem.lastPage = (lastPage < 1) ? 1 : lastPage;
-    newItem.scrollY = scrollY;
-    newItem.zoom = (zoom < 0.25f || zoom > 6.0f) ? 1.0f : zoom;
+    newItem.scrollX = (scrollX < 0) ? 0 : scrollX;
+    newItem.scrollY = (scrollY < 0) ? 0 : scrollY;
+    if (!(zoom >= SESSION_ZOOM_MIN)) {
+        newItem.zoom = 1.0f;
+    } else {
+        newItem.zoom = std::min(SESSION_ZOOM_MAX, zoom);
+    }
     newItem.timestamp = nowSec;
 
     m_items.insert(m_items.begin(), newItem);

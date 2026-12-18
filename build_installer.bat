@@ -62,6 +62,11 @@ echo [*] Verified all required files for installer packaging:
     echo     - pdf_doc.ico (Document Icon)
 echo.
 
+REM Ensure packaged executables/DLLs carry Medium Mandatory Level before bundling
+icacls "%~dp0FeathrPDF.exe" /setintegritylevel Medium >nul 2>&1
+icacls "%~dp0pdfthumb.dll" /setintegritylevel Medium >nul 2>&1
+icacls "%~dp0pdfium.dll" /setintegritylevel Medium >nul 2>&1
+
 REM Remove old installer before generating new one
 del /f /q "%~dp0FeathrPDF_Setup.exe" 2>nul
 
@@ -100,6 +105,7 @@ if /i "%~1" neq "--no-pause" if /i "%~2" neq "--no-pause" pause
 exit /b 1
 
 :SUCCESS
+icacls "%~dp0FeathrPDF_Setup.exe" /setintegritylevel Medium >nul 2>&1
 echo.
 echo ===================================================================
 echo [SUCCESS] INSTALLER BUILD COMPLETED SUCCESSFULLY!
@@ -117,5 +123,8 @@ copy /y "%~dp0pdfium.dll" "%~dp0dist\FeathrPDF\" >nul
 copy /y "%~dp0app.ico" "%~dp0dist\FeathrPDF\" >nul
 copy /y "%~dp0pdf_doc.ico" "%~dp0dist\FeathrPDF\" >nul
 if exist "%~dp0sample.pdf" copy /y "%~dp0sample.pdf" "%~dp0dist\FeathrPDF\" >nul
+icacls "%~dp0dist\FeathrPDF\FeathrPDF_Setup.exe" /setintegritylevel Medium >nul 2>&1
+icacls "%~dp0dist\FeathrPDF\FeathrPDF.exe" /setintegritylevel Medium >nul 2>&1
+icacls "%~dp0dist\FeathrPDF\pdfthumb.dll" /setintegritylevel Medium >nul 2>&1
 
 if /i "%~1" neq "--no-pause" if /i "%~2" neq "--no-pause" pause

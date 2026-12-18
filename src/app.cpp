@@ -415,6 +415,7 @@ PDFApp::PDFApp()
     , m_isDarkMode(false)
     , m_isModified(false)
     , m_sidebarVisible(true)
+    , m_sidebarWidth(220)
     , m_ribbonCollapsed(false)
     , m_baseTotalHeight(0.0)
     , m_baseMaxDisplayWidth(0.0)
@@ -535,9 +536,10 @@ void PDFApp::InvalidatePageCache(int pageIdx) {
 void PDFApp::SaveCurrentSession() {
     if (!m_filePath.empty() && HasDocument()) {
         int lastPage = m_activePageIndex + 1;
+        int scrollX = ContinuousCanvas::GetScrollX();
         int scrollY = ContinuousCanvas::GetScrollY();
-        float zoom = m_zoom;
-        SessionHistory::Instance().SaveSession(m_filePath, lastPage, scrollY, zoom);
+        float zoom = std::max(SESSION_ZOOM_MIN, std::min(SESSION_ZOOM_MAX, m_zoom));
+        SessionHistory::Instance().SaveSession(m_filePath, lastPage, scrollX, scrollY, zoom);
     }
 }
 
@@ -1001,60 +1003,87 @@ bool PDFApp::OpenDocument(const std::wstring& filePath) {
 
     m_zoom = 1.0f;
     UpdateLayoutFromActivePages();
-    SelectPageSingle(0);
-    ContinuousCanvas::ScrollToPage(m_hWndCanvas, 0);
+
+    // Silent Auto-Resume: restore page / exact scroll offsets / zoom from session history
+    // BEFORE the first viewport paint, so the user lands directly where they left off.
+    // No toast, no prompt, no extra click.
+    bool resumed = RestoreSessionView();
+
+    if (!resumed) {
+        SelectPageSingle(0);
+        ContinuousCanvas::ScrollToPage(m_hWndCanvas, 0);
+    }
+
     ClearUndoRedo();
     RefreshAllViews();
 
     if (m_hWndSidebar && m_sidebarVisible) {
-        NavigationSidebar::ScrollToPage(m_hWndSidebar, 0);
-    }
-
-    // Check reading history
-    SessionItem session;
-    bool hasHistory = SessionHistory::Instance().GetSession(filePath, session);
-
-    if (hasHistory && session.lastPage > 1 && session.lastPage <= (int)m_activePages.size()) {
-        int zoomPercent = (int)std::round(session.zoom * 100.0f);
-        if (zoomPercent < 25 || zoomPercent > 600) zoomPercent = 100;
-
-        std::wstring msg = L"Previously on Page " + std::to_wstring(session.lastPage) + 
-            L" (" + std::to_wstring(zoomPercent) + L"%)";
-
-        int savedPage = session.lastPage;
-        float savedZoom = session.zoom;
-        int savedScrollY = session.scrollY;
-
-        ShowGhostPopup(msg, L"", true, L"Resume", [this, savedPage, savedZoom, savedScrollY]() {
-            if (savedZoom >= 0.25f && savedZoom <= 6.0f) {
-                this->m_zoom = savedZoom;
-            } else {
-                this->m_zoom = 1.0f;
-            }
-            this->UpdateLayoutFromActivePages();
-
-            int targetPage = savedPage - 1;
-            this->SelectPageSingle(targetPage);
-
-            if (savedScrollY > 0) {
-                ContinuousCanvas::SetScroll(this->m_hWndCanvas, 0, savedScrollY);
-            } else {
-                ContinuousCanvas::ScrollToPage(this->m_hWndCanvas, targetPage);
-            }
-
-            this->ClearUndoRedo();
-            this->RefreshAllViews();
-
-            if (this->m_hWndSidebar && this->m_sidebarVisible) {
-                NavigationSidebar::ScrollToPage(this->m_hWndSidebar, targetPage);
-            }
-        }, 30000);
+        NavigationSidebar::ScrollToPage(m_hWndSidebar, m_activePageIndex);
     }
 
     SaveCurrentSession();
 
     // Post-Operation Memory Trimming: immediately drop RAM to floor
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Silent Auto-Resume
+// ---------------------------------------------------------------------------
+// Restores the last reading position of the document that was just loaded.
+// Everything happens synchronously inside OpenDocument(), before the canvas is
+// painted even once, so the first frame the user sees is already the resumed
+// one (zero delay, zero clicks, no toast).
+bool PDFApp::RestoreSessionView() {
+    if (!HasDocument() || m_filePath.empty()) return false;
+
+    SessionItem session;
+    if (!SessionHistory::Instance().GetSession(m_filePath, session)) return false;
+
+    const int pageCount = (int)m_activePages.size();
+    if (pageCount <= 0) return false;
+
+    // 1. Validate the page index against the CURRENT page count: the file may have
+    //    been replaced/edited externally, so the stored page may no longer exist.
+    int pageIndex = session.lastPage - 1;
+    if (pageIndex < 0) pageIndex = 0;
+    if (pageIndex > pageCount - 1) pageIndex = pageCount - 1;
+
+    // 2. Clamp the restored zoom into safe bounds (25% .. 500%) and reject NaN/garbage.
+    float zoom = session.zoom;
+    if (!(zoom >= SESSION_ZOOM_MIN)) zoom = 1.0f; // catches NaN, 0 and negatives
+    zoom = std::max(SESSION_ZOOM_MIN, std::min(SESSION_ZOOM_MAX, zoom));
+
+    m_zoom = zoom;
+    UpdateLayoutFromActivePages(); // rebuild page layout at the restored zoom
+
+    // 3. Restore the selection/active page without triggering a repaint.
+    m_selectedPages.clear();
+    m_selectedPages.insert(pageIndex);
+    m_anchorPageIndex = pageIndex;
+    m_activePageIndex = pageIndex;
+
+    // 4. Restore the exact scroll offset (device pixels, same zoom => same offset).
+    int targetX = std::max(0, session.scrollX);
+    int targetY = std::max(0, session.scrollY);
+    if (targetY == 0 && pageIndex > 0) {
+        // Legacy / inconsistent record (page > 1 but no vertical offset saved):
+        // fall back to the top of the saved page instead of the top of the document.
+        targetY = std::max(0, m_pages[pageIndex].layoutTop - 15);
+    }
+
+    if (m_hWndCanvas && IsWindow(m_hWndCanvas)) {
+        ContinuousCanvas::RestoreScroll(m_hWndCanvas, targetX, targetY);
+    }
+
+    // 5. Keep the active page in sync with what is actually visible at that offset.
+    int viewScrollX = 0, viewScrollY = 0, clientW = 0, clientH = 0;
+    ContinuousCanvas::GetViewportInfo(m_hWndCanvas, viewScrollX, viewScrollY, clientW, clientH);
+    if (clientH > 0) {
+        UpdateActivePageFromScroll(viewScrollY, clientH);
+    }
+
     return true;
 }
 
@@ -1161,7 +1190,15 @@ bool PDFApp::SaveDocument(const std::wstring& filePath) {
     }
     m_docStore.clear();
 
-    CopyFileW(tempFile, savePath.c_str(), FALSE);
+    if (!CopyFileW(tempFile, savePath.c_str(), FALSE)) {
+        DWORD err = GetLastError();
+        DeleteFileW(tempFile);
+        std::wstring errMsg = (err == ERROR_ACCESS_DENIED)
+            ? L"Permission denied when saving to this location. Please choose another folder or check Windows Controlled Folder Access."
+            : (L"Failed to write PDF file (Error " + std::to_wstring(err) + L").");
+        MessageBoxW(m_hWndMain, errMsg.c_str(), L"Save Error", MB_OK | MB_ICONERROR);
+        return false;
+    }
     DeleteFileW(tempFile);
 
     // Reopen the saved document as the single primary source document
@@ -1222,6 +1259,21 @@ bool PDFApp::SaveDocument(const std::wstring& filePath) {
     return true;
 }
 
+static void OpenInExplorer(const std::wstring& path, bool selectFile) {
+    if (path.empty()) return;
+    if (selectFile) {
+        PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(path.c_str());
+        if (pidl) {
+            HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, NULL, 0);
+            ILFree(pidl);
+            if (SUCCEEDED(hr)) return;
+        }
+        ShellExecuteW(NULL, L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), NULL, SW_SHOWNORMAL);
+    } else {
+        ShellExecuteW(NULL, L"open", path.c_str(), NULL, NULL, SW_SHOWNORMAL);
+    }
+}
+
 bool PDFApp::SaveDocumentAs() {
     if (m_activePages.empty()) return false;
 
@@ -1233,7 +1285,7 @@ bool PDFApp::SaveDocumentAs() {
     ofn.lpstrFilter = L"PDF Document (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrDefExt = L"pdf";
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_NOTESTFILECREATE;
 
     if (GetSaveFileNameW(&ofn)) {
         std::wstring targetPath = szFile;
@@ -1325,7 +1377,7 @@ void PDFApp::AppendPdfFiles() {
         ofn.nMaxFile = MAX_PATH;
         ofn.lpstrFilter = L"PDF Documents (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0";
         ofn.nFilterIndex = 1;
-        ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+        ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
         if (GetOpenFileNameW(&ofn)) {
             OpenDocument(szFile);
         }
@@ -1340,7 +1392,7 @@ void PDFApp::AppendPdfFiles() {
     ofn.lpstrFilter = L"PDF Documents (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrTitle = L"Select one or more PDF files to append...";
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_NOCHANGEDIR;
 
     if (!GetOpenFileNameW(&ofn)) {
         return;
@@ -1988,7 +2040,7 @@ void PDFApp::ExportSelectedPagesToJpg() {
         ofn.nFilterIndex = 1;
         ofn.lpstrDefExt = L"jpg";
         ofn.lpstrInitialDir = downloadsDir.c_str();
-        ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+        ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_NOTESTFILECREATE;
 
         if (!GetSaveFileNameW(&ofn)) {
             return; // User cancelled
@@ -2084,14 +2136,14 @@ void PDFApp::ExportSelectedPagesToJpg() {
             std::wstring fileName = (lastSlash != std::wstring::npos) ? fullPath.substr(lastSlash + 1) : fullPath;
 
             ShowGhostPopup(L"Successfully extracted 1 page to " + fileName, dirPath, true, L"Open directory", [fullPath]() {
-                ShellExecuteW(NULL, L"open", L"explorer.exe", (L"/select,\"" + fullPath + L"\"").c_str(), NULL, SW_SHOWNORMAL);
+                OpenInExplorer(fullPath, true);
             });
         }
     } else {
         if (successCount > 0) {
             std::wstring folder = targetFolder;
             ShowGhostPopup(L"Successfully extracted " + std::to_wstring(successCount) + L" pages", folder, true, L"Open directory", [folder]() {
-                ShellExecuteW(NULL, L"open", folder.c_str(), NULL, NULL, SW_SHOWNORMAL);
+                OpenInExplorer(folder, false);
             });
         }
     }
@@ -2135,7 +2187,7 @@ void PDFApp::ExportSelectedPagesToPdf() {
     ofn.lpstrFilter = L"PDF Files (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrDefExt = L"pdf";
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_NOTESTFILECREATE;
 
     if (!GetSaveFileNameW(&ofn)) {
         return; // User cancelled
@@ -2231,7 +2283,7 @@ void PDFApp::ExportSelectedPagesToPdf() {
     std::wstring msg = L"Successfully extracted " + std::to_wstring(count) + L" pages to " + outFileName;
 
     ShowGhostPopup(msg, dirPath, true, L"Open directory", [fullPath]() {
-        ShellExecuteW(NULL, L"open", L"explorer.exe", (L"/select,\"" + fullPath + L"\"").c_str(), NULL, SW_SHOWNORMAL);
+        OpenInExplorer(fullPath, true);
     });
 }
 
@@ -2498,6 +2550,36 @@ bool PDFApp::IsPageSelected(int pageIdx) const {
     return m_selectedPages.count(pageIdx) > 0;
 }
 
+int PDFApp::GetMaxSidebarWidth() const {
+    if (!m_hWndMain || !IsWindow(m_hWndMain)) return 460;
+    RECT rc;
+    GetClientRect(m_hWndMain, &rc);
+    int clientW = rc.right - rc.left;
+    int clientH = rc.bottom - rc.top;
+    int ribbonH = RibbonBar::GetHeight(m_ribbonCollapsed);
+    int bodyH = std::max(300, clientH - ribbonH);
+    // Max width renders ~1.5 pages vertically at reasonable resolution on the current screen
+    int targetThumbH = std::max(198, (int)std::round((double)bodyH / 1.5) - 38);
+    int targetThumbW = (int)std::round((double)targetThumbH * (160.0 / 198.0));
+    int byHeight = (int)std::round(((double)(targetThumbW - 40) * (156.0 / 120.0)) + 64.0);
+    int byWidth = std::max(260, clientW - 260);
+    return std::max(260, std::min(byWidth, byHeight));
+}
+
+void PDFApp::SetSidebarWidth(int width) {
+    int minW = GetMinSidebarWidth();
+    int maxW = GetMaxSidebarWidth();
+    int clamped = std::max(minW, std::min(maxW, width));
+    if (clamped == m_sidebarWidth) return;
+    m_sidebarWidth = clamped;
+
+    if (m_hWndMain && IsWindow(m_hWndMain)) {
+        RECT rc;
+        GetClientRect(m_hWndMain, &rc);
+        SendMessageW(m_hWndMain, WM_SIZE, 0, MAKELPARAM(rc.right - rc.left, rc.bottom - rc.top));
+    }
+}
+
 void PDFApp::ToggleSidebar() {
     m_sidebarVisible = !m_sidebarVisible;
     ShowWindow(m_hWndSidebar, m_sidebarVisible ? SW_SHOW : SW_HIDE);
@@ -2670,9 +2752,9 @@ ID2D1Bitmap* PDFApp::GetPageD2DTile(ID2D1RenderTarget* pRT, int pageIdx, int ful
         return nullptr;
     }
 
-    // Clamp tile with a small overscan margin (64px) strictly around visible viewport so panning is silky smooth
-    // while keeping offscreen bitmap allocation tiny (~4-6 MB max regardless of 600% zoom!)
-    const int PAD = 64;
+    // Large overscan margin (320px) around visible viewport so scrolling/panning at high zoom
+    // hits the cached GPU bitmap smoothly without CPU re-rendering on every wheel tick
+    const int PAD = 320;
     int tileX = std::max(0, reqX - PAD);
     int tileY = std::max(0, reqY - PAD);
     int tileRight = std::min(fullW, reqX + reqW + PAD);
@@ -4637,7 +4719,7 @@ void PDFApp::ShowExtractedPdfDialog(int pageCount, const std::wstring& filePath,
             ShellExecuteW(NULL, L"open", filePath.c_str(), NULL, NULL, SW_SHOWNORMAL);
         }},
         { L"Open directory", false, [filePath]() {
-            ShellExecuteW(NULL, L"open", L"explorer.exe", (L"/select,\"" + filePath + L"\"").c_str(), NULL, SW_SHOWNORMAL);
+            OpenInExplorer(filePath, true);
         }},
         { L"Close", false, []() {} }
     };
@@ -4655,7 +4737,7 @@ void PDFApp::ShowExtractedJpgSingleDialog(const std::wstring& filePath) {
             ShellExecuteW(NULL, L"open", filePath.c_str(), NULL, NULL, SW_SHOWNORMAL);
         }},
         { L"Open directory", false, [filePath]() {
-            ShellExecuteW(NULL, L"open", L"explorer.exe", (L"/select,\"" + filePath + L"\"").c_str(), NULL, SW_SHOWNORMAL);
+            OpenInExplorer(filePath, true);
         }},
         { L"No", false, []() {} }
     };

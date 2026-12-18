@@ -5,10 +5,17 @@
 #include <vector>
 #include <cstdint>
 
+// Safe bounds for persisted / restored zoom levels (25% .. 500%).
+// Values outside this range are clamped instead of being trusted, so a corrupt
+// or stale session file can never force an absurd layout allocation.
+constexpr float SESSION_ZOOM_MIN = 0.25f;
+constexpr float SESSION_ZOOM_MAX = 5.0f;
+
 struct SessionItem {
     std::wstring filePath;
     int lastPage = 1;       // 1-based page number
-    int scrollY = 0;        // Vertical scroll offset
+    int scrollX = 0;        // Horizontal scroll offset (device pixels)
+    int scrollY = 0;        // Vertical scroll offset (device pixels)
     float zoom = 1.0f;      // Current zoom factor
     uint64_t timestamp = 0; // Unix timestamp in seconds
 };
@@ -27,7 +34,7 @@ public:
     void Save();
 
     bool GetSession(const std::wstring& filePath, SessionItem& outItem) const;
-    void SaveSession(const std::wstring& filePath, int lastPage, int scrollY, float zoom);
+    void SaveSession(const std::wstring& filePath, int lastPage, int scrollX, int scrollY, float zoom);
     void RemoveSession(const std::wstring& filePath);
     void ClearAll();
 

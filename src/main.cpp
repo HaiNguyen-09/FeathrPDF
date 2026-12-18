@@ -7,6 +7,7 @@
 #include "resource.h"
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <objbase.h>
 
 static HWND g_hWndMain = NULL;
 static HWND g_hRibbon = NULL;
@@ -23,7 +24,9 @@ static void LayoutChildren(HWND hWnd) {
 
     PDFApp& app = PDFApp::Instance();
     int ribbonH = RibbonBar::GetHeight(app.IsRibbonCollapsed());
-    int sideW = app.IsSidebarVisible() ? 220 : 0;
+    int sideW = app.IsSidebarVisible()
+        ? std::max(app.GetMinSidebarWidth(), std::min(app.GetMaxSidebarWidth(), app.GetSidebarWidth()))
+        : 0;
     int bodyH = std::max(0, clientH - ribbonH);
     int canvasW = std::max(0, clientW - sideW);
 
@@ -245,6 +248,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
+    HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     INITCOMMONCONTROLSEX icex;
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
     icex.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES;
@@ -480,5 +484,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
     }
 
     PDFApp::Instance().Shutdown();
+    if (SUCCEEDED(hrCom)) {
+        CoUninitialize();
+    }
     return (int)msg.wParam;
 }

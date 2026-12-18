@@ -4,7 +4,7 @@
 ; ===================================================================
 
 #define MyAppName "FeathrPDF"
-#define MyAppVersion "1.3"
+#define MyAppVersion "1.4"
 #define MyAppPublisher "h_nguynn0."
 #define MyAppExeName "FeathrPDF.exe"
 
@@ -14,7 +14,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.3.0.0
+VersionInfoVersion=1.4.0.0
 VersionInfoCompany=h_nguynn0.
 VersionInfoDescription=FeathrPDF Setup
 VersionInfoCopyright=Copyright (C) 2026 h_nguynn0. All rights reserved.
@@ -28,7 +28,8 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesInstallIn64BitMode=x64os
+CloseApplications=yes
 ChangesAssociations=yes
 
 [Languages]
@@ -36,6 +37,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a Desktop shortcut"; GroupDescription: "Additional shortcuts:"
+Name: "startmenuicon"; Description: "Create Start Menu shortcuts"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 Name: "associate"; Description: "Associate as default PDF reader & Assign dedicated document icon (.pdf)"; GroupDescription: "File associations:"
 
 [Files]
@@ -47,8 +49,8 @@ Source: "pdf_doc.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "sample.pdf"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"
-Name: "{autoprograms}\{#MyAppName}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\app.ico"
+Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; Tasks: startmenuicon
+Name: "{autoprograms}\{#MyAppName}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\app.ico"; Tasks: startmenuicon
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
 
 [Registry]
@@ -78,8 +80,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{B4C83244-6C0F-4D2A-9A3E-74B6A68D5D01}"; ValueType: string; ValueData: "FeathrPDF Thumbnail Provider"; Flags: uninsdeletekey; Tasks: associate
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{B4C83244-6C0F-4D2A-9A3E-74B6A68D5D01}\InProcServer32"; ValueType: string; ValueData: "{app}\pdfthumb.dll"; Flags: uninsdeletekey; Tasks: associate
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{B4C83244-6C0F-4D2A-9A3E-74B6A68D5D01}\InProcServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"; Flags: uninsdeletekey; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\.pdf\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueData: "{B4C83244-6C0F-4D2A-9A3E-74B6A68D5D01}"; Flags: uninsdeletekey; Tasks: associate
-Root: HKCU; Subkey: "Software\Classes\FeathrPDF.Document\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueData: "{B4C83244-6C0F-4D2A-9A3E-74B6A68D5D01}"; Flags: uninsdeletekey; Tasks: associate
+Root: HKCU; Subkey: "Software\Classes\.pdf\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueData: "{{B4C83244-6C0F-4D2A-9A3E-74B6A68D5D01}"; Flags: uninsdeletekey; Tasks: associate
+Root: HKCU; Subkey: "Software\Classes\FeathrPDF.Document\ShellEx\{{e357fccd-a995-4576-b01f-234630154e96}"; ValueType: string; ValueData: "{{B4C83244-6C0F-4D2A-9A3E-74B6A68D5D01}"; Flags: uninsdeletekey; Tasks: associate
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch FeathrPDF now"; Flags: nowait postinstall skipifsilent

@@ -242,6 +242,10 @@ public:
     const std::wstring& GetCurrentFilePath() const { return m_filePath; }
     bool IsModified() const { return m_isModified; }
     bool IsSidebarVisible() const { return m_sidebarVisible; }
+    int GetSidebarWidth() const { return m_sidebarWidth; }
+    int GetMinSidebarWidth() const { return 64; }
+    int GetMaxSidebarWidth() const;
+    void SetSidebarWidth(int width);
     bool IsRibbonCollapsed() const { return m_ribbonCollapsed; }
     void ToggleSidebar();
     void ToggleRibbon();
@@ -321,6 +325,10 @@ private:
     void UpdateLayoutFromActivePages();
     void ClearUndoRedo();
 
+    // Silent auto-resume: restores last page / scrollX / scrollY / zoom from session history
+    // before the first viewport paint. Returns true when a saved position was applied.
+    bool RestoreSessionView();
+
     HINSTANCE m_hInstance;
     HWND m_hWndMain;
     HWND m_hWndRibbon;
@@ -349,6 +357,7 @@ private:
     bool m_isDarkMode;
     bool m_isModified;
     bool m_sidebarVisible;
+    int m_sidebarWidth;
     bool m_ribbonCollapsed;
     double m_baseTotalHeight;
     double m_baseMaxDisplayWidth;

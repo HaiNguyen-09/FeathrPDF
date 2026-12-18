@@ -17,6 +17,9 @@ public:
     static int GetScrollY();
     static int GetScrollX();
     static void SetScroll(HWND hCanvas, int scrollX, int scrollY);
+    // Applies a scroll offset WITHOUT repainting. Used for silent session restore so the
+    // very first viewport frame is already drawn at the resumed position (no visual jump).
+    static void RestoreScroll(HWND hCanvas, int scrollX, int scrollY);
     static void GetViewportInfo(HWND hCanvas, int& scrollX, int& scrollY, int& clientW, int& clientH);
     static ID2D1HwndRenderTarget* GetRenderTarget();
 };

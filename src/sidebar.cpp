@@ -35,6 +35,17 @@ static int g_minimapOffsetY = 0;
 static int g_hoveredPageIdx = -1;
 static bool g_isHoverTracking = false;
 
+// Sidebar width resize drag state
+static bool g_isResizingSidebar = false;
+static int g_resizeStartX = 0;
+static int g_resizeStartW = 220;
+
+static void ComputeMaxThumbBounds(int clientW, int& outMaxW, int& outMaxH) {
+    // At clientW == 64 (25% min): 40x50px (under 100p-144p); at clientW == 220 (100%): 160x198px
+    outMaxW = std::max(40, (int)std::round(40.0 + (double)(clientW - 64) * (120.0 / 156.0)));
+    outMaxH = std::max(50, (int)std::round((double)outMaxW * (198.0 / 160.0)));
+}
+
 struct SidebarItemLayout {
     int itemTop;     // Y offset of paper top in scroll coordinates
     int thumbX;      // X offset in client coordinates
@@ -49,14 +60,17 @@ static void ComputeSidebarLayout(const PDFApp& app, int clientW, std::vector<Sid
     int totalPages = (int)pages.size();
     outItems.reserve(totalPages);
 
+    int maxThumbW = MAX_THUMB_WIDTH, maxThumbH = MAX_THUMB_HEIGHT;
+    ComputeMaxThumbBounds(clientW, maxThumbW, maxThumbH);
+
     int curY = 10;
     for (int i = 0; i < totalPages; ++i) {
         double ptW = std::max(1.0, pages[i].widthPt);
         double ptH = std::max(1.0, pages[i].heightPt);
-        double scale = std::min((double)MAX_THUMB_WIDTH / ptW, (double)MAX_THUMB_HEIGHT / ptH);
+        double scale = std::min((double)maxThumbW / ptW, (double)maxThumbH / ptH);
         int thumbW = std::max(24, (int)std::round(ptW * scale));
         int thumbH = std::max(24, (int)std::round(ptH * scale));
-        int thumbX = std::max(12, (clientW - thumbW) / 2);
+        int thumbX = std::max(10, (clientW - thumbW) / 2);
         int slotH = thumbH + ITEM_BOTTOM_LABEL_H;
 
         outItems.push_back({ curY, thumbX, thumbW, thumbH, slotH });
@@ -646,6 +660,21 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_SETCURSOR: {
+        if (g_isResizingSidebar) {
+            SetCursor(LoadCursor(NULL, IDC_SIZEWE));
+            return TRUE;
+        }
+        if (LOWORD(lParam) == HTCLIENT) {
+            RECT rcClient;
+            GetClientRect(hWnd, &rcClient);
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hWnd, &pt);
+            if (pt.x >= (rcClient.right - rcClient.left) - 6) {
+                SetCursor(LoadCursor(NULL, IDC_SIZEWE));
+                return TRUE;
+            }
+        }
         if (g_isMinimapDragging) {
             SetCursor(LoadCursor(NULL, IDC_SIZEALL));
             return TRUE;
@@ -662,6 +691,11 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_CAPTURECHANGED: {
+        if (g_isResizingSidebar && (HWND)lParam != hWnd) {
+            g_isResizingSidebar = false;
+            NavigationSidebar::ClearCache();
+            InvalidateRect(hWnd, NULL, FALSE);
+        }
         if (g_isMinimapDragging && (HWND)lParam != hWnd) {
             g_isMinimapDragging = false;
             g_minimapPageIdx = -1;
@@ -738,6 +772,17 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
         GetClientRect(hWnd, &rcClient);
         int clientW = rcClient.right - rcClient.left;
 
+        if (x >= clientW - 6) {
+            POINT ptScreen = { x, y };
+            ClientToScreen(hWnd, &ptScreen);
+            g_isResizingSidebar = true;
+            g_resizeStartX = ptScreen.x;
+            g_resizeStartW = clientW;
+            SetCapture(hWnd);
+            SetCursor(LoadCursor(NULL, IDC_SIZEWE));
+            return 0;
+        }
+
         std::vector<SidebarItemLayout> items;
         int totalH = 0;
         ComputeSidebarLayout(app, clientW, items, totalH);
@@ -797,6 +842,16 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     case WM_MOUSEMOVE: {
         int x = (short)LOWORD(lParam);
         int y = (short)HIWORD(lParam);
+
+        if (g_isResizingSidebar && (wParam & MK_LBUTTON)) {
+            POINT ptScreen = { x, y };
+            ClientToScreen(hWnd, &ptScreen);
+            int newW = g_resizeStartW + (ptScreen.x - g_resizeStartX);
+            app.SetSidebarWidth(newW);
+            InvalidateRect(hWnd, NULL, FALSE);
+            UpdateWindow(hWnd);
+            return 0;
+        }
 
         if (g_isMinimapDragging && (wParam & MK_LBUTTON)) {
             RECT rcClient;
@@ -925,6 +980,15 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_LBUTTONUP: {
+        if (g_isResizingSidebar) {
+            g_isResizingSidebar = false;
+            if (GetCapture() == hWnd) ReleaseCapture();
+            SetCursor(LoadCursor(NULL, IDC_ARROW));
+            NavigationSidebar::ClearCache();
+            InvalidateRect(hWnd, NULL, FALSE);
+            UpdateWindow(hWnd);
+            return 0;
+        }
         if (g_isMinimapDragging) {
             ReleaseCapture();
             g_isMinimapDragging = false;
@@ -1153,12 +1217,14 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                 FillRect(memDC, &paperRc, hWhite);
                 DeleteObject(hWhite);
 
-                // Draw thumbnail content using dedicated thumbnail cache (validate dynamic dimensions)
+                // Draw thumbnail content using dedicated thumbnail cache
+                // During live resize drag: keep existing cached resolution and stretch smoothly;
+                // once drag finishes: cache is cleared and re-rendered at exact target resolution.
                 HBITMAP hThumbBmp = NULL;
+                BITMAP cachedBm = { 0 };
                 auto it = g_thumbCache.find(i);
-                if (it != g_thumbCache.end() && it->second) {
-                    BITMAP bm = { 0 };
-                    if (GetObject(it->second, sizeof(BITMAP), &bm) && bm.bmWidth == thumbW && bm.bmHeight == thumbH) {
+                if (it != g_thumbCache.end() && it->second && GetObject(it->second, sizeof(BITMAP), &cachedBm)) {
+                    if (g_isResizingSidebar || (cachedBm.bmWidth == thumbW && cachedBm.bmHeight == thumbH)) {
                         hThumbBmp = it->second;
                     } else {
                         DeleteObject(it->second);
@@ -1178,12 +1244,20 @@ static LRESULT CALLBACK SidebarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                     SelectObject(thumbMemDC, oldThumbBmp);
                     DeleteDC(thumbMemDC);
                     g_thumbCache[i] = hThumbBmp;
+                    GetObject(hThumbBmp, sizeof(BITMAP), &cachedBm);
                 }
 
                 if (hThumbBmp) {
                     HDC bmpDC = CreateCompatibleDC(hdc);
                     HBITMAP oldB = (HBITMAP)SelectObject(bmpDC, hThumbBmp);
-                    BitBlt(memDC, thumbX, itemTop, thumbW, thumbH, bmpDC, 0, 0, SRCCOPY);
+                    if (cachedBm.bmWidth == thumbW && cachedBm.bmHeight == thumbH) {
+                        BitBlt(memDC, thumbX, itemTop, thumbW, thumbH, bmpDC, 0, 0, SRCCOPY);
+                    } else {
+                        int oldMode = SetStretchBltMode(memDC, HALFTONE);
+                        SetBrushOrgEx(memDC, 0, 0, NULL);
+                        StretchBlt(memDC, thumbX, itemTop, thumbW, thumbH, bmpDC, 0, 0, cachedBm.bmWidth, cachedBm.bmHeight, SRCCOPY);
+                        SetStretchBltMode(memDC, oldMode);
+                    }
                     SelectObject(bmpDC, oldB);
                     DeleteDC(bmpDC);
                 }

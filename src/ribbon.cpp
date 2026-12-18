@@ -487,7 +487,7 @@ static LRESULT CALLBACK RibbonWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                 ofn.nMaxFile = MAX_PATH;
                 ofn.lpstrFilter = L"PDF Files (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0";
                 ofn.nFilterIndex = 1;
-                ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
                 if (GetOpenFileNameW(&ofn)) {
                     app.OpenInNewWindowOrCurrent(szFile);
                 }
@@ -528,7 +528,7 @@ static LRESULT CALLBACK RibbonWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             ofn.nMaxFile = MAX_PATH;
             ofn.lpstrFilter = L"PDF Files (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0";
             ofn.nFilterIndex = 1;
-            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
             if (GetOpenFileNameW(&ofn)) {
                 app.OpenInNewWindowOrCurrent(szFile);
             }

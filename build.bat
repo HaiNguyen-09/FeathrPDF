@@ -3,8 +3,10 @@ setlocal
 cd /d "%~dp0"
 echo [FeathrPDF] Building native C++ 64-bit application with icons...
 
-:: Close running instance if any to avoid file lock
+:: Close running instance if any to avoid file lock, and remove old binaries before relinking
 taskkill /F /IM FeathrPDF.exe >nul 2>&1
+del /f /q FeathrPDF.exe >nul 2>&1
+del /f /q pdfthumb.dll >nul 2>&1
 
 set "GXX=%~dp0w64devkit\bin\g++.exe"
 set "WINDRES=%~dp0w64devkit\bin\windres.exe"
@@ -50,6 +52,12 @@ copy /y pdfium.dll dist\FeathrPDF\ >nul
 copy /y app.ico dist\FeathrPDF\ >nul
 copy /y pdf_doc.ico dist\FeathrPDF\ >nul
 if exist register_pdf_assoc.bat copy /y register_pdf_assoc.bat dist\FeathrPDF\ >nul
+
+:: Ensure built binaries have Medium Mandatory Integrity Level (never Low)
+icacls FeathrPDF.exe /setintegritylevel Medium >nul 2>&1
+icacls pdfthumb.dll /setintegritylevel Medium >nul 2>&1
+icacls dist\FeathrPDF\FeathrPDF.exe /setintegritylevel Medium >nul 2>&1
+icacls dist\FeathrPDF\pdfthumb.dll /setintegritylevel Medium >nul 2>&1
 
 echo [SUCCESS] FeathrPDF.exe and pdfthumb.dll built successfully!
 echo.
