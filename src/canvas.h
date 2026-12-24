@@ -22,4 +22,10 @@ public:
     static void RestoreScroll(HWND hCanvas, int scrollX, int scrollY);
     static void GetViewportInfo(HWND hCanvas, int& scrollX, int& scrollY, int& clientW, int& clientH);
     static ID2D1HwndRenderTarget* GetRenderTarget();
+    static bool HasTextSelection();
+    static bool CopyTextSelection(HWND hCanvas);
+    static bool HasImageSelection();
+    static bool CopyImageSelection(HWND hCanvas);
+    static void ClearTextSelection(HWND hCanvas);
+    static void SetFileDragHover(HWND hCanvas, bool hover);
 };

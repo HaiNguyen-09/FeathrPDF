@@ -451,6 +451,7 @@ bool PDFApp::Initialize(HINSTANCE hInstance, HWND hWndMain) {
     m_isDarkMode = SessionHistory::Instance().IsDarkMode();
     m_highlightEverywhere = SessionHistory::Instance().IsHighlightEverywhere();
     m_freeFormHighlight = SessionHistory::Instance().IsFreeFormHighlight();
+    m_sidebarWidth = std::max(GetMinSidebarWidth(), SessionHistory::Instance().GetSidebarWidth());
     SetDarkMode(m_isDarkMode);
 
     UpdateTitleBar();
@@ -941,6 +942,32 @@ bool PDFApp::Redo() {
     UpdateTitleBar();
     RefreshAllViews();
     return true;
+}
+
+bool PDFApp::PromptSaveIfModified() {
+    if (!HasDocument() || !m_isModified) return true;
+    int ret = MessageBoxW(m_hWndMain,
+        L"The document has unsaved changes.\nDo you want to save changes before opening another file?",
+        L"FeathrPDF", MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (ret == IDCANCEL) return false;
+    if (ret == IDYES) {
+        if (!SaveDocument()) return false;
+    }
+    return true;
+}
+
+void PDFApp::OpenFileFromUI(const std::wstring& filePath, bool forceNewWindow) {
+    if (filePath.empty()) return;
+    if (forceNewWindow && HasDocument()) {
+        WCHAR exePath[MAX_PATH] = { 0 };
+        if (GetModuleFileNameW(NULL, exePath, MAX_PATH) > 0) {
+            std::wstring params = L"\"" + filePath + L"\"";
+            ShellExecuteW(NULL, L"open", exePath, params.c_str(), NULL, SW_SHOWNORMAL);
+            return;
+        }
+    }
+    if (!PromptSaveIfModified()) return;
+    OpenDocument(filePath);
 }
 
 void PDFApp::OpenInNewWindowOrCurrent(const std::wstring& filePath) {
@@ -2572,6 +2599,7 @@ void PDFApp::SetSidebarWidth(int width) {
     int clamped = std::max(minW, std::min(maxW, width));
     if (clamped == m_sidebarWidth) return;
     m_sidebarWidth = clamped;
+    SessionHistory::Instance().SetSidebarWidth(clamped);
 
     if (m_hWndMain && IsWindow(m_hWndMain)) {
         RECT rc;
@@ -3811,7 +3839,7 @@ bool PDFApp::ComputeTextHighlightRects(FPDF_PAGE page, FPDF_TEXTPAGE textPage, i
             bool sameLineY = (overlapY > 0.25f * minH) || (std::abs(mMidY - rMidY) <= std::max(4.5f, 0.48f * maxH));
             if (sameLineY) {
                 float gapX = std::max(m.left, r.left) - std::min(m.right, r.right);
-                if (gapX <= std::max(45.0f, 4.0f * maxH)) {
+                if (gapX <= std::max(220.0f, 16.0f * maxH)) {
                     m.left = std::min(m.left, r.left);
                     m.right = std::max(m.right, r.right);
                     m.bottom = std::min(m.bottom, r.bottom);
@@ -3837,7 +3865,271 @@ bool PDFApp::ComputeTextHighlightRects(FPDF_PAGE page, FPDF_TEXTPAGE textPage, i
         outVisualRects.push_back(m);
     }
 
+    // Textglide-style seamless 1-shape vertical bridging:
+    // Snap consecutive rows within the same paragraph/formula/matrix block so they meet cleanly
+    // at their midpoint with zero white gaps and zero vertical overlap seams.
+    for (size_t i = 0; i + 1 < outVisualRects.size(); ++i) {
+        FS_RECTF& prev = outVisualRects[i];
+        FS_RECTF& curr = outVisualRects[i + 1];
+        float maxRowH = std::max(prev.top - prev.bottom, curr.top - curr.bottom);
+        float gapY = prev.bottom - curr.top; // >0: gap, <0: overlap
+        bool horizNear = (std::min(prev.right, curr.right) >= std::max(prev.left, curr.left) - 18.0f);
+        if (horizNear && gapY <= std::max(26.0f, 2.0f * maxRowH)) {
+            float midY = (prev.bottom + curr.top) * 0.5f;
+            prev.bottom = std::min(prev.top, midY);
+            curr.top = std::max(curr.bottom, midY);
+        }
+    }
+
     return !outVisualRects.empty();
+}
+
+bool PDFApp::HasTextAtDevicePos(int pageIdx, int relX, int relY, int pageW, int pageH) {
+    FPDF_PAGE page = nullptr;
+    FPDF_TEXTPAGE textPage = nullptr;
+    if (!LoadPageForInteraction(pageIdx, page, textPage)) return false;
+    double px = 0.0, py = 0.0;
+    bool hit = false;
+    if (FPDF_DeviceToPage(page, 0, 0, pageW, pageH, 0, relX, relY, &px, &py)) {
+        hit = (FPDFText_GetCharIndexAtPos(textPage, px, py, 8.0, 8.0) >= 0);
+    }
+    ClosePageForInteraction(page, textPage);
+    return hit;
+}
+
+bool PDFApp::HitTestImageObject(int pageIdx, int relX, int relY, int pageW, int pageH, int& outObjIdx, FS_RECTF& outVisualRect) {
+    outObjIdx = -1;
+    outVisualRect = { 0, 0, 0, 0 };
+    if (!HasDocument() || pageIdx < 0 || pageIdx >= (int)m_activePages.size() || pageW <= 0 || pageH <= 0) return false;
+    const PageItem& item = m_activePages[pageIdx];
+    if (item.is_blank_page || item.widthPt <= 0.0 || item.heightPt <= 0.0) return false;
+
+    FPDF_DOCUMENT doc = nullptr;
+    auto itDoc = m_docStore.find(item.source_file_id);
+    if (itDoc != m_docStore.end() && itDoc->second.doc) {
+        doc = itDoc->second.doc;
+    } else if (!m_docStore.empty()) {
+        doc = m_docStore.begin()->second.doc;
+    }
+    if (!doc) return false;
+
+    int pageCount = FPDF_GetPageCount(doc);
+    int safeIdx = std::max(0, std::min(pageCount - 1, item.original_page_index));
+    FPDF_PAGE page = FPDF_LoadPage(doc, safeIdx);
+    if (!page) return false;
+    EnsurePageRotation(page, item);
+
+    double px = 0.0, py = 0.0;
+    bool found = false;
+    if (FPDF_DeviceToPage(page, 0, 0, pageW, pageH, 0, relX, relY, &px, &py)) {
+        int objCount = FPDFPage_CountObjects(page);
+        int vScaleW = std::max(1, (int)std::round(item.widthPt * 100.0));
+        int vScaleH = std::max(1, (int)std::round(item.heightPt * 100.0));
+        for (int i = objCount - 1; i >= 0; --i) {
+            FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
+            if (!obj || FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_IMAGE) continue;
+            float l = 0, b = 0, r = 0, t = 0;
+            if (FPDFPageObj_GetBounds(obj, &l, &b, &r, &t)) {
+                float minX = std::min(l, r), maxX = std::max(l, r);
+                float minY = std::min(b, t), maxY = std::max(b, t);
+                if (px >= (double)minX - 2.0 && px <= (double)maxX + 2.0 &&
+                    py >= (double)minY - 2.0 && py <= (double)maxY + 2.0) {
+                    int dx1 = 0, dy1 = 0, dx2 = 0, dy2 = 0;
+                    if (FPDF_PageToDevice(page, 0, 0, vScaleW, vScaleH, 0, minX, maxY, &dx1, &dy1) &&
+                        FPDF_PageToDevice(page, 0, 0, vScaleW, vScaleH, 0, maxX, minY, &dx2, &dy2)) {
+                        float vx1 = (float)((double)dx1 / 100.0);
+                        float vx2 = (float)((double)dx2 / 100.0);
+                        float vy1 = (float)(item.heightPt - (double)dy1 / 100.0);
+                        float vy2 = (float)(item.heightPt - (double)dy2 / 100.0);
+                        outVisualRect.left = std::clamp(std::min(vx1, vx2), 0.0f, (float)item.widthPt);
+                        outVisualRect.right = std::clamp(std::max(vx1, vx2), 0.0f, (float)item.widthPt);
+                        outVisualRect.bottom = std::clamp(std::min(vy1, vy2), 0.0f, (float)item.heightPt);
+                        outVisualRect.top = std::clamp(std::max(vy1, vy2), 0.0f, (float)item.heightPt);
+                        outObjIdx = i;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    FPDF_ClosePage(page);
+    return found;
+}
+
+bool PDFApp::FindImageInDeviceRect(int pageIdx, int relX1, int relY1, int relX2, int relY2, int pageW, int pageH, int& outObjIdx, FS_RECTF& outVisualRect) {
+    outObjIdx = -1;
+    outVisualRect = { 0, 0, 0, 0 };
+    if (!HasDocument() || pageIdx < 0 || pageIdx >= (int)m_activePages.size() || pageW <= 0 || pageH <= 0) return false;
+    const PageItem& item = m_activePages[pageIdx];
+    if (item.is_blank_page || item.widthPt <= 0.0 || item.heightPt <= 0.0) return false;
+
+    FPDF_DOCUMENT doc = nullptr;
+    auto itDoc = m_docStore.find(item.source_file_id);
+    if (itDoc != m_docStore.end() && itDoc->second.doc) {
+        doc = itDoc->second.doc;
+    } else if (!m_docStore.empty()) {
+        doc = m_docStore.begin()->second.doc;
+    }
+    if (!doc) return false;
+
+    int pageCount = FPDF_GetPageCount(doc);
+    int safeIdx = std::max(0, std::min(pageCount - 1, item.original_page_index));
+    FPDF_PAGE page = FPDF_LoadPage(doc, safeIdx);
+    if (!page) return false;
+    EnsurePageRotation(page, item);
+
+    double px1 = 0.0, py1 = 0.0, px2 = 0.0, py2 = 0.0;
+    bool found = false;
+    if (FPDF_DeviceToPage(page, 0, 0, pageW, pageH, 0, relX1, relY1, &px1, &py1) &&
+        FPDF_DeviceToPage(page, 0, 0, pageW, pageH, 0, relX2, relY2, &px2, &py2)) {
+        double selMinX = std::min(px1, px2), selMaxX = std::max(px1, px2);
+        double selMinY = std::min(py1, py2), selMaxY = std::max(py1, py2);
+        int objCount = FPDFPage_CountObjects(page);
+        int vScaleW = std::max(1, (int)std::round(item.widthPt * 100.0));
+        int vScaleH = std::max(1, (int)std::round(item.heightPt * 100.0));
+        for (int i = objCount - 1; i >= 0; --i) {
+            FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, i);
+            if (!obj || FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_IMAGE) continue;
+            float l = 0, b = 0, r = 0, t = 0;
+            if (FPDFPageObj_GetBounds(obj, &l, &b, &r, &t)) {
+                float minX = std::min(l, r), maxX = std::max(l, r);
+                float minY = std::min(b, t), maxY = std::max(b, t);
+                if ((double)maxX >= selMinX && (double)minX <= selMaxX &&
+                    (double)maxY >= selMinY && (double)minY <= selMaxY) {
+                    int dx1 = 0, dy1 = 0, dx2 = 0, dy2 = 0;
+                    if (FPDF_PageToDevice(page, 0, 0, vScaleW, vScaleH, 0, minX, maxY, &dx1, &dy1) &&
+                        FPDF_PageToDevice(page, 0, 0, vScaleW, vScaleH, 0, maxX, minY, &dx2, &dy2)) {
+                        float vx1 = (float)((double)dx1 / 100.0);
+                        float vx2 = (float)((double)dx2 / 100.0);
+                        float vy1 = (float)(item.heightPt - (double)dy1 / 100.0);
+                        float vy2 = (float)(item.heightPt - (double)dy2 / 100.0);
+                        outVisualRect.left = std::clamp(std::min(vx1, vx2), 0.0f, (float)item.widthPt);
+                        outVisualRect.right = std::clamp(std::max(vx1, vx2), 0.0f, (float)item.widthPt);
+                        outVisualRect.bottom = std::clamp(std::min(vy1, vy2), 0.0f, (float)item.heightPt);
+                        outVisualRect.top = std::clamp(std::max(vy1, vy2), 0.0f, (float)item.heightPt);
+                        outObjIdx = i;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    FPDF_ClosePage(page);
+    return found;
+}
+
+bool PDFApp::CopyImageObjectToClipboard(int pageIdx, int objIdx) {
+    if (!HasDocument() || pageIdx < 0 || pageIdx >= (int)m_activePages.size() || objIdx < 0) return false;
+    const PageItem& item = m_activePages[pageIdx];
+    if (item.is_blank_page) return false;
+
+    FPDF_DOCUMENT doc = nullptr;
+    auto itDoc = m_docStore.find(item.source_file_id);
+    if (itDoc != m_docStore.end() && itDoc->second.doc) {
+        doc = itDoc->second.doc;
+    } else if (!m_docStore.empty()) {
+        doc = m_docStore.begin()->second.doc;
+    }
+    if (!doc) return false;
+
+    int pageCount = FPDF_GetPageCount(doc);
+    int safeIdx = std::max(0, std::min(pageCount - 1, item.original_page_index));
+    FPDF_PAGE page = FPDF_LoadPage(doc, safeIdx);
+    if (!page) return false;
+    EnsurePageRotation(page, item);
+
+    bool ok = false;
+    int objCount = FPDFPage_CountObjects(page);
+    if (objIdx < objCount) {
+        FPDF_PAGEOBJECT obj = FPDFPage_GetObject(page, objIdx);
+        if (obj && FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_IMAGE) {
+            FPDF_BITMAP bmp = FPDFImageObj_GetRenderedBitmap(doc, page, obj);
+            if (!bmp) bmp = FPDFImageObj_GetBitmap(obj);
+            if (bmp) {
+                int w = FPDFBitmap_GetWidth(bmp);
+                int h = FPDFBitmap_GetHeight(bmp);
+                int stride = FPDFBitmap_GetStride(bmp);
+                int fmt = FPDFBitmap_GetFormat(bmp);
+                const BYTE* srcBuf = (const BYTE*)FPDFBitmap_GetBuffer(bmp);
+                if (w > 0 && h > 0 && srcBuf) {
+                    DWORD dibRowStride = (((DWORD)w * 3 + 3) & ~3);
+                    DWORD imageSize = dibRowStride * (DWORD)h;
+                    HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + imageSize);
+                    if (hDib) {
+                        BYTE* pDib = (BYTE*)GlobalLock(hDib);
+                        if (pDib) {
+                            BITMAPINFOHEADER* bih = (BITMAPINFOHEADER*)pDib;
+                            memset(bih, 0, sizeof(BITMAPINFOHEADER));
+                            bih->biSize = sizeof(BITMAPINFOHEADER);
+                            bih->biWidth = (LONG)w;
+                            bih->biHeight = (LONG)h;
+                            bih->biPlanes = 1;
+                            bih->biBitCount = 24;
+                            bih->biCompression = BI_RGB;
+                            bih->biSizeImage = imageSize;
+
+                            BYTE* dstPixels = pDib + sizeof(BITMAPINFOHEADER);
+                            for (int y = 0; y < h; ++y) {
+                                const BYTE* sRow = srcBuf + y * stride;
+                                BYTE* dRow = dstPixels + (h - 1 - y) * dibRowStride;
+                                for (int x = 0; x < w; ++x) {
+                                    BYTE b = 255, g = 255, r = 255;
+                                    if (fmt == FPDFBitmap_Gray) {
+                                        b = g = r = sRow[x];
+                                    } else if (fmt == FPDFBitmap_BGR) {
+                                        b = sRow[x * 3 + 0];
+                                        g = sRow[x * 3 + 1];
+                                        r = sRow[x * 3 + 2];
+                                    } else if (fmt == FPDFBitmap_BGRx) {
+                                        b = sRow[x * 4 + 0];
+                                        g = sRow[x * 4 + 1];
+                                        r = sRow[x * 4 + 2];
+                                    } else { // FPDFBitmap_BGRA
+                                        BYTE a = sRow[x * 4 + 3];
+                                        if (a == 255) {
+                                            b = sRow[x * 4 + 0];
+                                            g = sRow[x * 4 + 1];
+                                            r = sRow[x * 4 + 2];
+                                        } else if (a > 0) {
+                                            b = (BYTE)((sRow[x * 4 + 0] * a + 255 * (255 - a)) / 255);
+                                            g = (BYTE)((sRow[x * 4 + 1] * a + 255 * (255 - a)) / 255);
+                                            r = (BYTE)((sRow[x * 4 + 2] * a + 255 * (255 - a)) / 255);
+                                        }
+                                    }
+                                    dRow[x * 3 + 0] = b;
+                                    dRow[x * 3 + 1] = g;
+                                    dRow[x * 3 + 2] = r;
+                                }
+                            }
+                            GlobalUnlock(hDib);
+
+                            if (OpenClipboard(m_hWndMain)) {
+                                EmptyClipboard();
+                                if (SetClipboardData(CF_DIB, hDib)) {
+                                    ok = true;
+                                } else {
+                                    GlobalFree(hDib);
+                                }
+                                CloseClipboard();
+                            } else {
+                                GlobalFree(hDib);
+                            }
+                        } else {
+                            GlobalFree(hDib);
+                        }
+                    }
+                }
+                FPDFBitmap_Destroy(bmp);
+            }
+        }
+    }
+
+    FPDF_ClosePage(page);
+    return ok;
 }
 
 void PDFApp::ApplyInkPath(int pageIdx, const std::vector<POINT>& screenPoints, int pageX, int pageY, int pageW, int pageH) {

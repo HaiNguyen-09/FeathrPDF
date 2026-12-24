@@ -27,7 +27,7 @@ if %errorlevel% neq 0 (
 )
 
 echo [*] Compiling C++ source files with -O2 optimization...
-"%GXX%" -O2 -municode -mwindows -std=c++17 src\main.cpp src\app.cpp src\ribbon.cpp src\sidebar.cpp src\canvas.cpp src\printer.cpp src\history.cpp src\tool_popup.cpp src\color_picker.cpp src\app_res.o -Iinclude -Isrc lib\pdfium.dll.lib -ld2d1 -ldwrite -lgdiplus -lgdi32 -lmsimg32 -luser32 -lshell32 -lshlwapi -lcomctl32 -lcomdlg32 -lole32 -lwinspool -luxtheme -ldwmapi -o FeathrPDF.exe
+"%GXX%" -O2 -municode -mwindows -std=c++17 src\main.cpp src\app.cpp src\ribbon.cpp src\sidebar.cpp src\canvas.cpp src\printer.cpp src\history.cpp src\tool_popup.cpp src\color_picker.cpp src\app_res.o -Iinclude -Isrc lib\pdfium.dll.lib -ld2d1 -ldwrite -lgdiplus -lgdi32 -lmsimg32 -luser32 -lshell32 -lshlwapi -lcomctl32 -lcomdlg32 -lole32 -luuid -lwinspool -luxtheme -ldwmapi -o FeathrPDF.exe
 
 if %errorlevel% neq 0 (
     echo [ERROR] Build failed!

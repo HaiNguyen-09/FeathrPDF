@@ -138,6 +138,8 @@ void SessionHistory::Load() {
                     m_highlightEverywhere = (val == "1" || _stricmp(val.c_str(), "true") == 0);
                 } else if (_stricmp(key.c_str(), "FreeFormHighlight") == 0) {
                     m_freeFormHighlight = (val == "1" || _stricmp(val.c_str(), "true") == 0);
+                } else if (_stricmp(key.c_str(), "SidebarWidth") == 0) {
+                    try { m_sidebarWidth = std::max(64, std::stoi(val)); } catch (...) {}
                 }
             }
         } else if (hasItem) {
@@ -206,7 +208,8 @@ void SessionHistory::Save() {
     file << "[Settings]\n";
     file << "DarkMode = " << (m_isDarkMode ? 1 : 0) << "\n";
     file << "HighlightEverywhere = " << (m_highlightEverywhere ? 1 : 0) << "\n";
-    file << "FreeFormHighlight = " << (m_freeFormHighlight ? 1 : 0) << "\n\n";
+    file << "FreeFormHighlight = " << (m_freeFormHighlight ? 1 : 0) << "\n";
+    file << "SidebarWidth = " << m_sidebarWidth << "\n\n";
 
     for (const auto& item : m_items) {
         if (item.filePath.empty()) continue;

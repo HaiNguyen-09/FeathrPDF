@@ -154,18 +154,47 @@ struct DragTextPageEntry {
 };
 static std::map<int, DragTextPageEntry> g_dragTextPages;
 
-static void CleanupDragTextPage() {
-    for (auto& kv : g_dragTextPages) {
+// Persistent text selection state (for default left-click select mode)
+static bool g_isSelectingText = false;
+static int g_selectStartPage = -1;
+static POINT g_selectStart = { 0, 0 };
+static POINT g_selectCurrent = { 0, 0 };
+static std::map<int, DragTextPageEntry> g_selectTextPages;
+static bool g_isFileDragHover = false;
+
+// Embedded image selection state (for default left-click / right-click Copy Image)
+static int g_selectedImagePage = -1;
+static int g_selectedImageObjIdx = -1;
+static FS_RECTF g_selectedImageRect = { 0, 0, 0, 0 };
+
+static void ClearSelectedImage() {
+    g_selectedImagePage = -1;
+    g_selectedImageObjIdx = -1;
+    g_selectedImageRect = { 0, 0, 0, 0 };
+}
+
+static void CleanupTextPagesMap(std::map<int, DragTextPageEntry>& m) {
+    for (auto& kv : m) {
         if (kv.second.textPage || kv.second.page) {
             PDFApp::Instance().ClosePageForInteraction(kv.second.page, kv.second.textPage);
         }
     }
-    g_dragTextPages.clear();
+    m.clear();
+}
+
+static void CleanupDragTextPage() {
+    CleanupTextPagesMap(g_dragTextPages);
+}
+
+static void CleanupSelectTextPages() {
+    CleanupTextPagesMap(g_selectTextPages);
+    g_isSelectingText = false;
+    g_selectStartPage = -1;
 }
 
 static int GetPageDisplayX(int clientW, int pageDisplayW, int maxDisplayW);
 
-static void UpdateMultiPageTextHighlight(PDFApp& app, int clientW, int startPage, POINT docStart, POINT docCurrent) {
+static void UpdateMultiPageTextHighlight(PDFApp& app, int clientW, int startPage, POINT docStart, POINT docCurrent, std::map<int, DragTextPageEntry>& outPages) {
     const auto& pages = app.GetPages();
     if (pages.empty() || startPage < 0 || startPage >= (int)pages.size()) return;
 
@@ -178,7 +207,7 @@ static void UpdateMultiPageTextHighlight(PDFApp& app, int clientW, int startPage
     int lo = std::min(startPage, endPage);
     int hi = std::max(startPage, endPage);
 
-    for (auto& kv : g_dragTextPages) {
+    for (auto& kv : outPages) {
         if (kv.first < lo || kv.first > hi) {
             kv.second.rects.clear();
         }
@@ -190,7 +219,7 @@ static void UpdateMultiPageTextHighlight(PDFApp& app, int clientW, int startPage
         int pageX = GetPageDisplayX(clientW, p.displayW, maxDisplayW);
         int docPageX = pageX + g_canvasScrollX;
 
-        DragTextPageEntry& entry = g_dragTextPages[pi];
+        DragTextPageEntry& entry = outPages[pi];
         if (!entry.page && !entry.textPage) {
             if (!app.LoadPageForInteraction(pi, entry.page, entry.textPage)) {
                 entry.rects.clear();
@@ -240,6 +269,67 @@ static void UpdateMultiPageTextHighlight(PDFApp& app, int clientW, int startPage
         app.ComputeTextHighlightRects(entry.page, entry.textPage, pi,
             sRelX, sRelY, cRelX, cRelY, p.displayW, p.displayH,
             entry.startCharIdx, entry.lastEndCharIdx, entry.rects);
+    }
+}
+
+static void RenderUnionTextHighlight(ID2D1HwndRenderTarget* pRT, const std::map<int, DragTextPageEntry>& textPages,
+    const std::vector<PageInfo>& pages, int clientW, int maxDisplayW, D2D1_COLOR_F col) {
+    if (!pRT || !g_pSolidBrush || !g_pD2DFactory || textPages.empty()) return;
+    ID2D1PathGeometry* pUnionGeo = nullptr;
+    for (const auto& kv : textPages) {
+        int pi = kv.first;
+        if (pi >= 0 && pi < (int)pages.size() && !kv.second.rects.empty()) {
+            const PageInfo& dp = pages[pi];
+            int dPageX = GetPageDisplayX(clientW, dp.displayW, maxDisplayW);
+            int dPageY = dp.layoutTop - g_canvasScrollY;
+            float sx = (float)dp.displayW / (float)std::max(1.0, dp.widthPt);
+            float sy = (float)dp.displayH / (float)std::max(1.0, dp.heightPt);
+            for (const auto& r : kv.second.rects) {
+                float rx1 = std::round(dPageX + r.left * sx);
+                float rx2 = std::round(dPageX + r.right * sx);
+                float ryTop = std::round(dPageY + (float)(dp.heightPt - r.top) * sy);
+                float ryBot = std::round(dPageY + (float)(dp.heightPt - r.bottom) * sy);
+                D2D1_RECT_F d2dRect = D2D1::RectF(
+                    std::min(rx1, rx2), std::min(ryTop, ryBot),
+                    std::max(rx1, rx2), std::max(ryTop, ryBot));
+                ID2D1RectangleGeometry* pRectGeo = nullptr;
+                if (SUCCEEDED(g_pD2DFactory->CreateRectangleGeometry(d2dRect, &pRectGeo)) && pRectGeo) {
+                    if (!pUnionGeo) {
+                        if (SUCCEEDED(g_pD2DFactory->CreatePathGeometry(&pUnionGeo)) && pUnionGeo) {
+                            ID2D1GeometrySink* pSink = nullptr;
+                            if (SUCCEEDED(pUnionGeo->Open(&pSink)) && pSink) {
+                                pSink->SetFillMode(D2D1_FILL_MODE_WINDING);
+                                pSink->BeginFigure(D2D1::Point2F(d2dRect.left, d2dRect.top), D2D1_FIGURE_BEGIN_FILLED);
+                                pSink->AddLine(D2D1::Point2F(d2dRect.right, d2dRect.top));
+                                pSink->AddLine(D2D1::Point2F(d2dRect.right, d2dRect.bottom));
+                                pSink->AddLine(D2D1::Point2F(d2dRect.left, d2dRect.bottom));
+                                pSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                                pSink->Close();
+                                pSink->Release();
+                            }
+                        }
+                    } else {
+                        ID2D1PathGeometry* pNextGeo = nullptr;
+                        if (SUCCEEDED(g_pD2DFactory->CreatePathGeometry(&pNextGeo)) && pNextGeo) {
+                            ID2D1GeometrySink* pSink = nullptr;
+                            if (SUCCEEDED(pNextGeo->Open(&pSink)) && pSink) {
+                                pUnionGeo->CombineWithGeometry(pRectGeo, D2D1_COMBINE_MODE_UNION, nullptr, pSink);
+                                pSink->Close();
+                                pSink->Release();
+                            }
+                            pUnionGeo->Release();
+                            pUnionGeo = pNextGeo;
+                        }
+                    }
+                    pRectGeo->Release();
+                }
+            }
+        }
+    }
+    if (pUnionGeo) {
+        g_pSolidBrush->SetColor(col);
+        pRT->FillGeometry(pUnionGeo, g_pSolidBrush);
+        pUnionGeo->Release();
     }
 }
 
@@ -380,6 +470,84 @@ void ContinuousCanvas::ResetScroll() {
     g_wheelAccumX = 0.0;
     g_wheelAccumY = 0.0;
     g_hasQueuedScroll = false;
+    CleanupSelectTextPages();
+}
+
+bool ContinuousCanvas::HasTextSelection() {
+    for (const auto& kv : g_selectTextPages) {
+        if (!kv.second.rects.empty() && kv.second.textPage &&
+            kv.second.startCharIdx >= 0 && kv.second.lastEndCharIdx >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ContinuousCanvas::CopyTextSelection(HWND hCanvas) {
+    if (!HasTextSelection()) return false;
+    std::wstring combined;
+    for (const auto& kv : g_selectTextPages) {
+        const auto& e = kv.second;
+        if (!e.textPage || e.rects.empty() || e.startCharIdx < 0 || e.lastEndCharIdx < 0) continue;
+        int idxA = std::min(e.startCharIdx, e.lastEndCharIdx);
+        int idxB = std::max(e.startCharIdx, e.lastEndCharIdx);
+        int count = idxB - idxA + 1;
+        if (count <= 0) continue;
+        std::vector<unsigned short> buf(count + 2, 0);
+        int written = FPDFText_GetText(e.textPage, idxA, count, buf.data());
+        if (written > 0) {
+            std::wstring part((const wchar_t*)buf.data());
+            if (!combined.empty() && !part.empty()) combined += L"\r\n";
+            combined += part;
+        }
+    }
+    if (combined.empty()) return false;
+    if (OpenClipboard(hCanvas)) {
+        EmptyClipboard();
+        size_t bytes = (combined.length() + 1) * sizeof(wchar_t);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (hMem) {
+            void* pMem = GlobalLock(hMem);
+            if (pMem) {
+                memcpy(pMem, combined.c_str(), bytes);
+                GlobalUnlock(hMem);
+                SetClipboardData(CF_UNICODETEXT, hMem);
+            } else {
+                GlobalFree(hMem);
+            }
+        }
+        CloseClipboard();
+        return true;
+    }
+    return false;
+}
+
+void ContinuousCanvas::ClearTextSelection(HWND hCanvas) {
+    bool changed = !g_selectTextPages.empty() || g_isSelectingText || (g_selectedImagePage >= 0);
+    if (changed) {
+        CleanupSelectTextPages();
+        ClearSelectedImage();
+        if (hCanvas && IsWindow(hCanvas)) {
+            InvalidateRect(hCanvas, NULL, FALSE);
+        }
+    }
+}
+
+bool ContinuousCanvas::HasImageSelection() {
+    return (g_selectedImagePage >= 0 && g_selectedImageObjIdx >= 0);
+}
+
+bool ContinuousCanvas::CopyImageSelection(HWND hCanvas) {
+    if (!HasImageSelection()) return false;
+    return PDFApp::Instance().CopyImageObjectToClipboard(g_selectedImagePage, g_selectedImageObjIdx);
+}
+
+void ContinuousCanvas::SetFileDragHover(HWND hCanvas, bool hover) {
+    if (g_isFileDragHover == hover) return;
+    g_isFileDragHover = hover;
+    if (hCanvas && IsWindow(hCanvas)) {
+        InvalidateRect(hCanvas, NULL, FALSE);
+    }
 }
 
 static void GetScrollBounds(HWND hWnd, int& maxScrollX, int& maxScrollY, int& clientW, int& clientH, int& maxDisplayW) {
@@ -1199,8 +1367,9 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
 
     case WM_LBUTTONDOWN: {
         if (!app.HasDocument()) return 0;
-        int x = LOWORD(lParam);
-        int y = HIWORD(lParam);
+        SetFocus(hWnd);
+        int x = (short)LOWORD(lParam);
+        int y = (short)HIWORD(lParam);
         int docX = x + g_canvasScrollX;
         int docY = y + g_canvasScrollY;
 
@@ -1210,12 +1379,36 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
 
         ToolMode tool = app.GetTool();
         if (tool == TOOL_PAN) {
-            g_isPanning = true;
-            g_panStart = { x, y };
-            g_panStartScrollX = g_canvasScrollX;
-            g_panStartScrollY = g_canvasScrollY;
-            SetCapture(hWnd);
+            CleanupSelectTextPages();
+            ClearSelectedImage();
+            int pageIdx = HitTestPage(app.GetPages(), clientW, x, docY);
+            if (pageIdx >= 0) {
+                const auto& pages = app.GetPages();
+                const PageInfo& p = pages[pageIdx];
+                int pageX = GetPageDisplayX(clientW, p.displayW, app.GetMaxDisplayWidth());
+                int relX = x - pageX;
+                int relY = docY - p.layoutTop;
+
+                int objIdx = -1;
+                FS_RECTF imgRect = { 0, 0, 0, 0 };
+                if (!app.HasTextAtDevicePos(pageIdx, relX, relY, p.displayW, p.displayH) &&
+                    app.HitTestImageObject(pageIdx, relX, relY, p.displayW, p.displayH, objIdx, imgRect)) {
+                    g_selectedImagePage = pageIdx;
+                    g_selectedImageObjIdx = objIdx;
+                    g_selectedImageRect = imgRect;
+                } else {
+                    g_isSelectingText = true;
+                    g_selectStartPage = pageIdx;
+                    g_selectStart = { docX, docY };
+                    g_selectCurrent = { docX, docY };
+                    UpdateMultiPageTextHighlight(app, clientW, pageIdx, g_selectStart, g_selectCurrent, g_selectTextPages);
+                    SetCapture(hWnd);
+                }
+            }
+            InvalidateRect(hWnd, NULL, FALSE);
         } else if (tool == TOOL_HIGHLIGHT || tool == TOOL_PEN) {
+            CleanupSelectTextPages();
+            ClearSelectedImage();
             int pageIdx = HitTestPage(app.GetPages(), clientW, x, docY);
             if (pageIdx >= 0) {
                 CleanupDragTextPage();
@@ -1227,11 +1420,13 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                 g_inkPoints.push_back({ docX, docY });
 
                 if (tool == TOOL_HIGHLIGHT && !app.IsHighlightEverywhere()) {
-                    UpdateMultiPageTextHighlight(app, clientW, pageIdx, g_drawStart, g_drawCurrent);
+                    UpdateMultiPageTextHighlight(app, clientW, pageIdx, g_drawStart, g_drawCurrent, g_dragTextPages);
                 }
                 SetCapture(hWnd);
             }
         } else if (tool == TOOL_ERASER) {
+            CleanupSelectTextPages();
+            ClearSelectedImage();
             g_isErasing = true;
             g_erasedAnyInGesture = false;
             g_lastErasePos = { x, y };
@@ -1239,6 +1434,69 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             HandleEraseAt(hWnd, x, y);
         }
         return 0;
+    }
+
+    case WM_RBUTTONUP: {
+        if (app.HasDocument() && app.GetTool() == TOOL_PAN) {
+            if (!ContinuousCanvas::HasTextSelection()) {
+                int x = (short)LOWORD(lParam);
+                int y = (short)HIWORD(lParam);
+                RECT rc;
+                GetClientRect(hWnd, &rc);
+                int clientW = rc.right - rc.left;
+                int docY = y + g_canvasScrollY;
+                int pageIdx = HitTestPage(app.GetPages(), clientW, x, docY);
+                if (pageIdx >= 0) {
+                    const PageInfo& p = app.GetPages()[pageIdx];
+                    int pageX = GetPageDisplayX(clientW, p.displayW, app.GetMaxDisplayWidth());
+                    int relX = x - pageX;
+                    int relY = docY - p.layoutTop;
+                    int objIdx = -1;
+                    FS_RECTF imgRect = { 0, 0, 0, 0 };
+                    if (app.HitTestImageObject(pageIdx, relX, relY, p.displayW, p.displayH, objIdx, imgRect)) {
+                        g_selectedImagePage = pageIdx;
+                        g_selectedImageObjIdx = objIdx;
+                        g_selectedImageRect = imgRect;
+                        InvalidateRect(hWnd, NULL, FALSE);
+                    }
+                }
+            }
+
+            if (ContinuousCanvas::HasImageSelection() && !ContinuousCanvas::HasTextSelection()) {
+                POINT ptScreen;
+                GetCursorPos(&ptScreen);
+                HMENU hMenu = CreatePopupMenu();
+                AppendMenuW(hMenu, MF_STRING, 5003, L"Copy Image");
+                int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, ptScreen.x, ptScreen.y, 0, hWnd, NULL);
+                DestroyMenu(hMenu);
+                if (cmd == 5003) {
+                    ContinuousCanvas::CopyImageSelection(hWnd);
+                }
+                return 0;
+            }
+
+            if (ContinuousCanvas::HasTextSelection()) {
+                POINT ptScreen;
+                GetCursorPos(&ptScreen);
+                HMENU hMenu = CreatePopupMenu();
+                AppendMenuW(hMenu, MF_STRING, 5001, L"Copy");
+                AppendMenuW(hMenu, MF_STRING, 5002, L"Highlight Selection");
+                int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, ptScreen.x, ptScreen.y, 0, hWnd, NULL);
+                DestroyMenu(hMenu);
+                if (cmd == 5001) {
+                    ContinuousCanvas::CopyTextSelection(hWnd);
+                } else if (cmd == 5002) {
+                    for (const auto& kv : g_selectTextPages) {
+                        if (!kv.second.rects.empty()) {
+                            app.ApplyHighlightRects(kv.first, kv.second.rects);
+                        }
+                    }
+                    ContinuousCanvas::ClearTextSelection(hWnd);
+                }
+                return 0;
+            }
+        }
+        break;
     }
 
     case WM_MBUTTONDOWN: {
@@ -1276,7 +1534,28 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             }
             ToolMode tool = app.GetTool();
             if (tool == TOOL_PAN) {
-                SetCursor(LoadCursor(NULL, IDC_HAND));
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hWnd, &pt);
+                RECT rc;
+                GetClientRect(hWnd, &rc);
+                int overPage = app.HasDocument()
+                    ? HitTestPage(app.GetPages(), rc.right - rc.left, pt.x, pt.y + g_canvasScrollY)
+                    : -1;
+                bool useIBeam = false;
+                if (g_isSelectingText) {
+                    useIBeam = true;
+                } else if (overPage >= 0) {
+                    const PageInfo& p = app.GetPages()[overPage];
+                    int pageX = GetPageDisplayX(rc.right - rc.left, p.displayW, app.GetMaxDisplayWidth());
+                    int relX = pt.x - pageX;
+                    int relY = (pt.y + g_canvasScrollY) - p.layoutTop;
+                    int dummyObj = -1;
+                    FS_RECTF dummyRc = { 0, 0, 0, 0 };
+                    useIBeam = app.HasTextAtDevicePos(overPage, relX, relY, p.displayW, p.displayH) ||
+                               !app.HitTestImageObject(overPage, relX, relY, p.displayW, p.displayH, dummyObj, dummyRc);
+                }
+                SetCursor(LoadCursor(NULL, useIBeam ? IDC_IBEAM : IDC_ARROW));
             } else if (tool == TOOL_HIGHLIGHT) {
                 if (!app.IsHighlightEverywhere()) {
                     SetCursor(LoadCursor(NULL, IDC_IBEAM));
@@ -1320,6 +1599,42 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
 
+        if (g_isSelectingText && g_selectStartPage >= 0) {
+            int docX = x + g_canvasScrollX;
+            int docY = y + g_canvasScrollY;
+            g_selectCurrent = { docX, docY };
+            RECT rc;
+            GetClientRect(hWnd, &rc);
+            int clientW = rc.right - rc.left;
+            UpdateMultiPageTextHighlight(app, clientW, g_selectStartPage, g_selectStart, g_selectCurrent, g_selectTextPages);
+
+            // Also select an embedded image if the drag rectangle intersects it
+            ClearSelectedImage();
+            const auto& pages = app.GetPages();
+            int maxDispW = app.GetMaxDisplayWidth();
+            for (int pi = 0; pi < (int)pages.size(); ++pi) {
+                const PageInfo& p = pages[pi];
+                if (p.layoutTop <= std::max(g_selectStart.y, g_selectCurrent.y) &&
+                    p.layoutBottom >= std::min(g_selectStart.y, g_selectCurrent.y)) {
+                    int docPageX = GetPageDisplayX(clientW, p.displayW, maxDispW) + g_canvasScrollX;
+                    int objIdx = -1;
+                    FS_RECTF imgRect = { 0, 0, 0, 0 };
+                    if (app.FindImageInDeviceRect(pi,
+                        g_selectStart.x - docPageX, g_selectStart.y - p.layoutTop,
+                        g_selectCurrent.x - docPageX, g_selectCurrent.y - p.layoutTop,
+                        p.displayW, p.displayH, objIdx, imgRect)) {
+                        g_selectedImagePage = pi;
+                        g_selectedImageObjIdx = objIdx;
+                        g_selectedImageRect = imgRect;
+                        break;
+                    }
+                }
+            }
+
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+
         if (g_isDrawing && g_activeDrawPage >= 0) {
             int docX = x + g_canvasScrollX;
             int docY = y + g_canvasScrollY;
@@ -1332,7 +1647,7 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                     RECT rc;
                     GetClientRect(hWnd, &rc);
                     int clientW = rc.right - rc.left;
-                    UpdateMultiPageTextHighlight(app, clientW, g_activeDrawPage, g_drawStart, g_drawCurrent);
+                    UpdateMultiPageTextHighlight(app, clientW, g_activeDrawPage, g_drawStart, g_drawCurrent, g_dragTextPages);
                 } else if (app.IsFreeFormHighlight()) {
                     if (g_inkPoints.empty()) {
                         g_inkPoints.push_back({ docX, docY });
@@ -1357,6 +1672,9 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             g_isPanning = false;
             g_isMiddlePanning = false;
         }
+        if (g_isSelectingText && (HWND)lParam != hWnd) {
+            g_isSelectingText = false;
+        }
         if (g_isDrawing && (HWND)lParam != hWnd) {
             g_isDrawing = false;
             g_activeDrawPage = -1;
@@ -1368,6 +1686,19 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
     }
 
     case WM_LBUTTONUP: {
+        if (g_isSelectingText) {
+            g_isSelectingText = false;
+            if (GetCapture() == hWnd) ReleaseCapture();
+            int dragDx = std::abs(g_selectCurrent.x - g_selectStart.x);
+            int dragDy = std::abs(g_selectCurrent.y - g_selectStart.y);
+            if (dragDx <= 2 && dragDy <= 2) {
+                CleanupSelectTextPages();
+                ClearSelectedImage();
+            }
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+
         if (g_isPanning) {
             g_isPanning = false;
             ReleaseCapture();
@@ -1406,7 +1737,7 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                 if (tool == TOOL_HIGHLIGHT) {
                     if (!app.IsHighlightEverywhere()) {
                         // Multi-page text-aware highlighting via PDFium fpdf_text.h
-                        UpdateMultiPageTextHighlight(app, clientW, drawPage, g_drawStart, g_drawCurrent);
+                        UpdateMultiPageTextHighlight(app, clientW, drawPage, g_drawStart, g_drawCurrent, g_dragTextPages);
                         int dragDx = std::abs(g_drawCurrent.x - g_drawStart.x);
                         int dragDy = std::abs(g_drawCurrent.y - g_drawStart.y);
                         bool hasSpan = (dragDx > 2 || dragDy > 2);
@@ -1538,39 +1869,33 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                 );
 
                 // Fill card
-                D2D1_COLOR_F cardBg = isDark ? 
-                    D2D1::ColorF(24.0f / 255.0f, 24.0f / 255.0f, 27.0f / 255.0f) : 
-                    D2D1::ColorF(1.0f, 1.0f, 1.0f);
+                D2D1_COLOR_F cardBg = g_isFileDragHover
+                    ? (isDark ? D2D1::ColorF(20.0f / 255.0f, 52.0f / 255.0f, 36.0f / 255.0f)
+                              : D2D1::ColorF(236.0f / 255.0f, 253.0f / 255.0f, 245.0f / 255.0f))
+                    : (isDark ? D2D1::ColorF(24.0f / 255.0f, 24.0f / 255.0f, 27.0f / 255.0f)
+                              : D2D1::ColorF(1.0f, 1.0f, 1.0f));
                 g_pSolidBrush->SetColor(cardBg);
                 g_pRenderTarget->FillRoundedRectangle(roundedCard, g_pSolidBrush);
 
                 // Stroke card border
-                D2D1_COLOR_F cardBorder = isDark ? 
-                    D2D1::ColorF(39.0f / 255.0f, 39.0f / 255.0f, 42.0f / 255.0f) : 
-                    D2D1::ColorF(180.0f / 255.0f, 185.0f / 255.0f, 195.0f / 255.0f);
+                D2D1_COLOR_F cardBorder = g_isFileDragHover
+                    ? D2D1::ColorF(34.0f / 255.0f, 197.0f / 255.0f, 94.0f / 255.0f)
+                    : (isDark ? D2D1::ColorF(39.0f / 255.0f, 39.0f / 255.0f, 42.0f / 255.0f)
+                              : D2D1::ColorF(180.0f / 255.0f, 185.0f / 255.0f, 195.0f / 255.0f));
                 g_pSolidBrush->SetColor(cardBorder);
-                g_pRenderTarget->DrawRoundedRectangle(roundedCard, g_pSolidBrush, 2.0f, g_pDashStrokeStyle);
+                g_pRenderTarget->DrawRoundedRectangle(roundedCard, g_pSolidBrush, g_isFileDragHover ? 2.5f : 2.0f, g_pDashStrokeStyle);
 
                 // Title
-                D2D1_COLOR_F titleCol = isDark ? 
-                    D2D1::ColorF(244.0f / 255.0f, 244.0f / 255.0f, 245.0f / 255.0f) : 
-                    D2D1::ColorF(32.0f / 255.0f, 33.0f / 255.0f, 36.0f / 255.0f);
+                D2D1_COLOR_F titleCol = g_isFileDragHover
+                    ? (isDark ? D2D1::ColorF(134.0f / 255.0f, 239.0f / 255.0f, 172.0f / 255.0f)
+                              : D2D1::ColorF(21.0f / 255.0f, 128.0f / 255.0f, 61.0f / 255.0f))
+                    : (isDark ? D2D1::ColorF(244.0f / 255.0f, 244.0f / 255.0f, 245.0f / 255.0f)
+                              : D2D1::ColorF(32.0f / 255.0f, 33.0f / 255.0f, 36.0f / 255.0f));
                 g_pSolidBrush->SetColor(titleCol);
-                D2D1_RECT_F titleRc = D2D1::RectF((float)cardX, (float)(cardY + 50), (float)(cardX + cardW), (float)(cardY + 95));
+                D2D1_RECT_F titleRc = D2D1::RectF((float)cardX, (float)(cardY + 78), (float)(cardX + cardW), (float)(cardY + 125));
                 const WCHAR szTitle[] = L"Drag and drop PDF files here";
                 if (g_pTextFormatLarge) {
                     g_pRenderTarget->DrawTextW(szTitle, (UINT32)wcslen(szTitle), g_pTextFormatLarge, titleRc, g_pSolidBrush);
-                }
-
-                // Subtitle
-                D2D1_COLOR_F subCol = isDark ? 
-                    D2D1::ColorF(161.0f / 255.0f, 161.0f / 255.0f, 170.0f / 255.0f) : 
-                    D2D1::ColorF(95.0f / 255.0f, 99.0f / 255.0f, 104.0f / 255.0f);
-                g_pSolidBrush->SetColor(subCol);
-                D2D1_RECT_F subRc = D2D1::RectF((float)(cardX + 20), (float)(cardY + 105), (float)(cardX + cardW - 20), (float)(cardY + 145));
-                const WCHAR szSub[] = L"Instant high-performance native reading • Smooth zooming & annotations";
-                if (g_pTextFormatNormal) {
-                    g_pRenderTarget->DrawTextW(szSub, (UINT32)wcslen(szSub), g_pTextFormatNormal, subRc, g_pSolidBrush);
                 }
             } else {
                 ShowWindow(g_hBtnEmptyOpen, SW_HIDE);
@@ -1680,6 +2005,31 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                         }
                     }
 
+                    // Active Text Selection Overlay (default mode left-click select)
+                    if (!g_selectTextPages.empty()) {
+                        D2D1_COLOR_F selCol = D2D1::ColorF(59.0f / 255.0f, 130.0f / 255.0f, 246.0f / 255.0f, 0.30f);
+                        RenderUnionTextHighlight(g_pRenderTarget, g_selectTextPages, pages, clientW, maxDisplayW, selCol);
+                    }
+
+                    // Active Embedded Image Selection Overlay
+                    if (g_selectedImagePage >= 0 && g_selectedImagePage < (int)pages.size() && g_selectedImageObjIdx >= 0) {
+                        const PageInfo& ip = pages[g_selectedImagePage];
+                        int iPageX = GetPageDisplayX(clientW, ip.displayW, maxDisplayW);
+                        int iPageY = ip.layoutTop - g_canvasScrollY;
+                        float sx = (float)ip.displayW / (float)std::max(1.0, ip.widthPt);
+                        float sy = (float)ip.displayH / (float)std::max(1.0, ip.heightPt);
+                        float ix1 = iPageX + g_selectedImageRect.left * sx;
+                        float ix2 = iPageX + g_selectedImageRect.right * sx;
+                        float iyTop = iPageY + (float)(ip.heightPt - g_selectedImageRect.top) * sy;
+                        float iyBot = iPageY + (float)(ip.heightPt - g_selectedImageRect.bottom) * sy;
+                        const float pad = 6.0f;
+                        D2D1_RECT_F imgRc = D2D1::RectF(
+                            std::min(ix1, ix2) - pad, std::min(iyTop, iyBot) - pad,
+                            std::max(ix1, ix2) + pad, std::max(iyTop, iyBot) + pad);
+                        g_pSolidBrush->SetColor(D2D1::ColorF(59.0f / 255.0f, 130.0f / 255.0f, 246.0f / 255.0f, 0.28f));
+                        g_pRenderTarget->FillRectangle(imgRc, g_pSolidBrush);
+                    }
+
                     // Live Highlight Preview (Text-Aware / Free-Form Lasso / Overlay Rect)
                     if (g_isDrawing && app.GetTool() == TOOL_HIGHLIGHT && g_activeDrawPage >= 0) {
                         ToolConfig cfg = app.GetHighlightConfig();
@@ -1692,25 +2042,7 @@ static LRESULT CALLBACK CanvasWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                         g_pSolidBrush->SetColor(hlCol);
 
                         if (!app.IsHighlightEverywhere()) {
-                            for (const auto& kv : g_dragTextPages) {
-                                int pi = kv.first;
-                                if (pi >= 0 && pi < (int)pages.size() && !kv.second.rects.empty()) {
-                                    const PageInfo& dp = pages[pi];
-                                    int dPageX = GetPageDisplayX(clientW, dp.displayW, maxDisplayW);
-                                    int dPageY = dp.layoutTop - g_canvasScrollY;
-                                    float sx = (float)dp.displayW / (float)std::max(1.0, dp.widthPt);
-                                    float sy = (float)dp.displayH / (float)std::max(1.0, dp.heightPt);
-                                    for (const auto& r : kv.second.rects) {
-                                        float rx1 = dPageX + r.left * sx;
-                                        float rx2 = dPageX + r.right * sx;
-                                        float ryTop = dPageY + (float)(dp.heightPt - r.top) * sy;
-                                        float ryBot = dPageY + (float)(dp.heightPt - r.bottom) * sy;
-                                        g_pRenderTarget->FillRectangle(D2D1::RectF(
-                                            std::min(rx1, rx2), std::min(ryTop, ryBot),
-                                            std::max(rx1, rx2), std::max(ryTop, ryBot)), g_pSolidBrush);
-                                    }
-                                }
-                            }
+                            RenderUnionTextHighlight(g_pRenderTarget, g_dragTextPages, pages, clientW, maxDisplayW, hlCol);
                         } else if (app.IsFreeFormHighlight()) {
                             if (g_inkPoints.size() >= 2) {
                                 ID2D1PathGeometry* pLassoGeo = nullptr;

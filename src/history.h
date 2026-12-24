@@ -47,6 +47,9 @@ public:
     bool IsFreeFormHighlight() const { return m_freeFormHighlight; }
     void SetFreeFormHighlight(bool val) { m_freeFormHighlight = val; Save(); }
 
+    int GetSidebarWidth() const { return m_sidebarWidth; }
+    void SetSidebarWidth(int width) { m_sidebarWidth = width; Save(); }
+
     const std::vector<SessionItem>& GetRecentList() const { return m_items; }
 
 private:
@@ -55,5 +58,6 @@ private:
     bool m_isDarkMode = false;
     bool m_highlightEverywhere = false;
     bool m_freeFormHighlight = false;
+    int m_sidebarWidth = 220;
     static const size_t MAX_HISTORY_ITEMS = 100;
 };

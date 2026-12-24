@@ -168,6 +168,8 @@ public:
 
     // Document operations
     bool OpenDocument(const std::wstring& filePath);
+    bool PromptSaveIfModified();
+    void OpenFileFromUI(const std::wstring& filePath, bool forceNewWindow = false);
     void OpenInNewWindowOrCurrent(const std::wstring& filePath);
     bool NewBlankDocument();
     bool SaveDocument(const std::wstring& filePath = L"");
@@ -282,6 +284,10 @@ public:
     bool ComputeTextHighlightRects(FPDF_PAGE page, FPDF_TEXTPAGE textPage, int pageIdx,
         int startRelX, int startRelY, int curRelX, int curRelY, int pageW, int pageH,
         int& inOutStartCharIdx, int& inOutLastValidEndCharIdx, std::vector<FS_RECTF>& outVisualRects);
+    bool HasTextAtDevicePos(int pageIdx, int relX, int relY, int pageW, int pageH);
+    bool HitTestImageObject(int pageIdx, int relX, int relY, int pageW, int pageH, int& outObjIdx, FS_RECTF& outVisualRect);
+    bool FindImageInDeviceRect(int pageIdx, int relX1, int relY1, int relX2, int relY2, int pageW, int pageH, int& outObjIdx, FS_RECTF& outVisualRect);
+    bool CopyImageObjectToClipboard(int pageIdx, int objIdx);
 
     // Direct2D GPU Hardware Acceleration
     ID2D1Bitmap* GetPageD2DBitmap(ID2D1RenderTarget* pRT, int pageIdx, int destW, int destH);

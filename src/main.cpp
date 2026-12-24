@@ -8,6 +8,77 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <objbase.h>
+#include <oleidl.h>
+
+class MainDropTarget : public IDropTarget {
+public:
+    MainDropTarget() : m_ref(1), m_allow(false) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = (ULONG)InterlockedDecrement(&m_ref);
+        if (c == 0) delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) override {
+        m_allow = false;
+        if (pDataObj) {
+            FORMATETC fmt = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            if (pDataObj->QueryGetData(&fmt) == S_OK) {
+                m_allow = true;
+            }
+        }
+        if (pdwEffect) *pdwEffect = m_allow ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        if (m_allow) ContinuousCanvas::SetFileDragHover(PDFApp::Instance().GetCanvasWindow(), true);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* pdwEffect) override {
+        if (pdwEffect) *pdwEffect = m_allow ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        m_allow = false;
+        ContinuousCanvas::SetFileDragHover(PDFApp::Instance().GetCanvasWindow(), false);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD, POINTL, DWORD* pdwEffect) override {
+        ContinuousCanvas::SetFileDragHover(PDFApp::Instance().GetCanvasWindow(), false);
+        if (!m_allow || !pDataObj) {
+            if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        if (pdwEffect) *pdwEffect = DROPEFFECT_COPY;
+        FORMATETC fmt = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM stg = { 0 };
+        if (SUCCEEDED(pDataObj->GetData(&fmt, &stg)) && stg.hGlobal) {
+            HDROP hDrop = (HDROP)GlobalLock(stg.hGlobal);
+            if (hDrop) {
+                WCHAR szFile[MAX_PATH] = { 0 };
+                if (DragQueryFileW(hDrop, 0, szFile, MAX_PATH)) {
+                    PDFApp::Instance().OpenFileFromUI(szFile, false);
+                }
+                GlobalUnlock(stg.hGlobal);
+            }
+            ReleaseStgMedium(&stg);
+        }
+        m_allow = false;
+        return S_OK;
+    }
+private:
+    LONG m_ref;
+    bool m_allow;
+};
+
+static MainDropTarget* g_pDropTarget = nullptr;
 
 static HWND g_hWndMain = NULL;
 static HWND g_hRibbon = NULL;
@@ -68,6 +139,8 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
         LayoutChildren(hWnd);
         DragAcceptFiles(hWnd, TRUE);
+        g_pDropTarget = new MainDropTarget();
+        RegisterDragDrop(hWnd, g_pDropTarget);
         return 0;
     }
 
@@ -113,7 +186,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         HDROP hDrop = (HDROP)wParam;
         WCHAR szFile[MAX_PATH] = { 0 };
         if (DragQueryFileW(hDrop, 0, szFile, MAX_PATH)) {
-            PDFApp::Instance().OpenDocument(szFile);
+            PDFApp::Instance().OpenFileFromUI(szFile, false);
         }
         DragFinish(hDrop);
         return 0;
@@ -228,7 +301,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         PDFApp& app = PDFApp::Instance();
         app.SaveCurrentSession();
         if (app.IsModified()) {
-            int ret = MessageBoxW(hWnd, L"The document has unsaved changes.\nDo you want to save changes before exiting?", L"Confirm Exit", MB_YESNOCANCEL | MB_ICONQUESTION);
+            int ret = MessageBoxW(hWnd, L"The document has unsaved changes.\nDo you want to save changes before exiting?", L"FeathrPDF", MB_YESNOCANCEL | MB_ICONQUESTION);
             if (ret == IDCANCEL) return 0;
             if (ret == IDYES) {
                 if (!app.SaveDocument()) return 0; // Failed or cancelled save
@@ -239,6 +312,11 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     }
 
     case WM_DESTROY:
+        RevokeDragDrop(hWnd);
+        if (g_pDropTarget) {
+            g_pDropTarget->Release();
+            g_pDropTarget = nullptr;
+        }
         PDFApp::Instance().SaveCurrentSession();
         PostQuitMessage(0);
         return 0;
@@ -248,7 +326,7 @@ static LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
-    HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    HRESULT hrCom = OleInitialize(NULL);
     INITCOMMONCONTROLSEX icex;
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
     icex.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES;
@@ -374,6 +452,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                 if (hSidebar) {
                     SendMessageW(hSidebar, WM_KEYDOWN, VK_ESCAPE, 0);
                 }
+                ContinuousCanvas::ClearTextSelection(app.GetCanvasWindow());
                 continue;
             }
 
@@ -390,7 +469,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
             // Ctrl combinations
             if (ctrl) {
-                if (msg.wParam == 'Z' || msg.wParam == 'z') {
+                if (msg.wParam == 'C' || msg.wParam == 'c') {
+                    HWND hSidebar = app.GetSidebarWindow();
+                    if (GetFocus() != hSidebar) {
+                        if (ContinuousCanvas::HasTextSelection()) {
+                            ContinuousCanvas::CopyTextSelection(app.GetCanvasWindow());
+                            continue;
+                        } else if (ContinuousCanvas::HasImageSelection()) {
+                            ContinuousCanvas::CopyImageSelection(app.GetCanvasWindow());
+                            continue;
+                        }
+                    }
+                } else if (msg.wParam == 'Z' || msg.wParam == 'z') {
                     if (shift) app.Redo(); else app.Undo();
                     continue;
                 } else if (msg.wParam == 'Y' || msg.wParam == 'y') {
@@ -485,7 +575,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
     PDFApp::Instance().Shutdown();
     if (SUCCEEDED(hrCom)) {
-        CoUninitialize();
+        OleUninitialize();
     }
     return (int)msg.wParam;
 }

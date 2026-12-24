@@ -480,6 +480,7 @@ static LRESULT CALLBACK RibbonWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             DestroyMenu(hMenu);
 
             if (cmd == 3101) {
+                bool forceNewWin = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
                 WCHAR szFile[MAX_PATH] = { 0 };
                 ofn.hwndOwner = app.GetMainWindow();
@@ -489,7 +490,7 @@ static LRESULT CALLBACK RibbonWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
                 ofn.nFilterIndex = 1;
                 ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
                 if (GetOpenFileNameW(&ofn)) {
-                    app.OpenInNewWindowOrCurrent(szFile);
+                    app.OpenFileFromUI(szFile, forceNewWin);
                 }
             } else if (cmd == 3102) {
                 app.SaveDocument();
@@ -521,6 +522,7 @@ static LRESULT CALLBACK RibbonWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         case IDC_RIBBON_BTN_OPEN: {
+            bool forceNewWin = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             OPENFILENAMEW ofn = { sizeof(OPENFILENAMEW) };
             WCHAR szFile[MAX_PATH] = { 0 };
             ofn.hwndOwner = app.GetMainWindow();
@@ -530,7 +532,7 @@ static LRESULT CALLBACK RibbonWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
             ofn.nFilterIndex = 1;
             ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
             if (GetOpenFileNameW(&ofn)) {
-                app.OpenInNewWindowOrCurrent(szFile);
+                app.OpenFileFromUI(szFile, forceNewWin);
             }
             break;
         }
