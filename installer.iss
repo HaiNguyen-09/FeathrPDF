@@ -23,7 +23,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=.
 OutputBaseFilename=FeathrPDF_Setup
-SetupIconFile=app.ico
+SetupIconFile=asset\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
@@ -44,9 +44,8 @@ Name: "associate"; Description: "Associate as default PDF reader & Assign dedica
 Source: "{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "pdfthumb.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "pdf_doc.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "sample.pdf"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "asset\app.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "asset\pdf_doc.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; Tasks: startmenuicon

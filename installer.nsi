@@ -33,8 +33,8 @@ InstallDir "$LOCALAPPDATA\Programs\${PRODUCT_NAME}"
 RequestExecutionLevel user
 
 ; --- Cấu hình giao diện và Icon ---
-!define MUI_ICON "app.ico"
-!define MUI_UNICON "app.ico"
+!define MUI_ICON "asset\app.ico"
+!define MUI_UNICON "asset\app.ico"
 !define MUI_ABORTWARNING
 !define MUI_UNABORTWARNING
 
@@ -81,9 +81,8 @@ Section "!Core Application Files (Required)" SecMain
     File "FeathrPDF.exe"
     File "pdfthumb.dll"
     File "pdfium.dll"
-    File "app.ico"
-    File "pdf_doc.ico"
-    File /nonfatal "sample.pdf"
+    File "asset\app.ico"
+    File "asset\pdf_doc.ico"
     
     ; Tạo bộ gỡ cài đặt có giao diện Wizard
     WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -179,7 +178,6 @@ Section "Uninstall"
     Delete "$INSTDIR\pdfthumb.dll"
     Delete "$INSTDIR\app.ico"
     Delete "$INSTDIR\pdf_doc.ico"
-    Delete "$INSTDIR\sample.pdf"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"
 

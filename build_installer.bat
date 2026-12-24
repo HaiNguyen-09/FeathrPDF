@@ -31,14 +31,14 @@ if not exist "%~dp0pdfium.dll" (
     exit /b 1
 )
 
-if not exist "%~dp0app.ico" (
-    echo [ERROR] app.ico not found!
+if not exist "%~dp0asset\app.ico" (
+    echo [ERROR] asset\app.ico not found!
     if /i "%~1" neq "--no-pause" if /i "%~2" neq "--no-pause" pause
     exit /b 1
 )
 
-if not exist "%~dp0pdf_doc.ico" (
-    echo [ERROR] pdf_doc.ico not found!
+if not exist "%~dp0asset\pdf_doc.ico" (
+    echo [ERROR] asset\pdf_doc.ico not found!
     if /i "%~1" neq "--no-pause" if /i "%~2" neq "--no-pause" pause
     exit /b 1
 )
@@ -120,9 +120,8 @@ copy /y "%~dp0FeathrPDF_Setup.exe" "%~dp0dist\FeathrPDF\" >nul
 copy /y "%~dp0FeathrPDF.exe" "%~dp0dist\FeathrPDF\" >nul
 copy /y "%~dp0pdfthumb.dll" "%~dp0dist\FeathrPDF\" >nul
 copy /y "%~dp0pdfium.dll" "%~dp0dist\FeathrPDF\" >nul
-copy /y "%~dp0app.ico" "%~dp0dist\FeathrPDF\" >nul
-copy /y "%~dp0pdf_doc.ico" "%~dp0dist\FeathrPDF\" >nul
-if exist "%~dp0sample.pdf" copy /y "%~dp0sample.pdf" "%~dp0dist\FeathrPDF\" >nul
+copy /y "%~dp0asset\app.ico" "%~dp0dist\FeathrPDF\" >nul
+copy /y "%~dp0asset\pdf_doc.ico" "%~dp0dist\FeathrPDF\" >nul
 icacls "%~dp0dist\FeathrPDF\FeathrPDF_Setup.exe" /setintegritylevel Medium >nul 2>&1
 icacls "%~dp0dist\FeathrPDF\FeathrPDF.exe" /setintegritylevel Medium >nul 2>&1
 icacls "%~dp0dist\FeathrPDF\pdfthumb.dll" /setintegritylevel Medium >nul 2>&1

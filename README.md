@@ -1,61 +1,43 @@
-# FeathrPDF - Ultra-Lightweight Native PDF Reader & Editor for Windows (C++ / Direct2D)
+# FeathrPDF
 
-> **Author / Developer:** `Gemini Flash 3.8 High` (yes i didnt touch the code)  
-> **Platform:** Windows 10 & Windows 11 (64-bit Native C++ Win32 / Direct2D)  
-> **Performance:** DirectX GPU hardware-accelerated, offline, ultra-low idle memory footprint, instant launch.
+A lightweight, native 64-bit Windows PDF reader and editor built with C++, Win32, Direct2D, and PDFium.
+Made using Antigravity Hydrogen
 
 ---
 
-## 🌟 Architecture & Key Features
+## Features
 
-### 1. Direct2D GPU Hardware Acceleration
-- **Direct2D Render Target (`d2d1.lib`)**: Fully leverages GPUs via a DirectX 11 Direct2D Device Context.
-- **VRAM Texture Mapping**: Decoded PDF page bitmaps are uploaded directly to GPU VRAM as textures. Zooming, smooth scrolling, and panning are processed in hardware via bilinear filtering, completely eliminating stutter and CPU spikes.
+### Reading & Navigation
+- **GPU-Accelerated Rendering:** Uses Direct2D (`d2d1`) with high-zoom tile caching (`> 150%` zoom) for smooth scrolling and crisp zooming up to 600%.
+- **Low Memory Footprint:** Trims off-screen page caches and process working set memory automatically during idle periods.
+- **Middle-Click Hand Panning:** Drag with the middle mouse button to pan the document in any tool mode without switching tools.
+- **Resizable Thumbnail Sidebar:** Drag the sidebar edge to scale page previews, with an interactive red viewport minimap, multi-select, drag-to-reorder, rotate, copy/paste, and delete.
+- **Auto-Resume & Dark Mode:** Automatically restores your last page, scroll offset, zoom level, and sidebar width per document, with full Dark/Light theme support.
 
-### 2. Idle Memory Trimming
-- **Built-in Idle Memory Trimmer**: Automatically trims off-screen page caches and reclaims process working set memory during idle periods.
-- Maintains an ultra-low idle memory floor even with large documents or high zoom levels.
+### Selection & Annotations
+- **Unified Text Selection:** Left-click and drag across single or multiple pages to select text (including multi-line paragraphs and equations) with **Ctrl+C** copy or **Right-Click → Copy / Highlight Selection**.
+- **Embedded Image Copy:** Click, drag across, or right-click images inside a PDF to select them and copy full-resolution bitmaps to the clipboard (**Ctrl+C** or **Right-Click → Copy Image**).
+- **Text-Aware & Free-Form Highlighter (`H`):** Snaps cleanly to PDF text lines with Multiply blending so text stays sharp, or toggle **Highlight everywhere** / **Free-form highlight** for scanned pages and lasso regions.
+- **Pen (`P`) & Stroke Eraser (`E`):** Draw continuous ink strokes across single or multiple pages with customizable size (1–25px), opacity (10–100%), quick color presets, and full HSV/RGB/HEX color picker; erase whole strokes cleanly without affecting PDF content.
+- **Unlimited Undo/Redo:** Full `Ctrl+Z` / `Ctrl+Y` history for annotations and page edits.
 
-### 3. Professional Annotation Tools & Color Picker
-- **Size & Opacity Sliders**: Fine-tune stroke width (1px - 25px) and opacity (10% - 100%).
-- **16 Quick Colors & HEX Input**: Select quick presets or enter any custom HEX code with real-time preview.
-- **Professional Color Picker Dialog**:
-  - 64-color curated designer palette.
-  - HSV color spectrum canvas with luminance slider.
-  - RGB inputs with spinners and bidirectional HEX code synchronization.
+### File Management & Printing
+- **Smart File Opening:** Opening a file replaces the current document (prompting to save unsaved changes); hold `Shift` while opening (`Shift+Ctrl+O` or `Shift` + Open) to open in a new window. **Recent Files** opens in a new window automatically.
+- **Page Extraction & Merging:** Insert/append external PDFs, insert blank pages, and export selected pages to PDF or high-DPI JPG images.
+- **Native Print Dialog (`Ctrl+P`):** Supports custom page ranges (`1-5 ; 8`), odd/even subsets, reverse print, paper sizes (A4, Letter, Legal, A3, A5), orientation, pages-per-sheet (1–16), and copies.
 
-### 4. Touch / Stroke-Based Eraser & Full Undo/Redo
-- **Stroke-Based Eraser (`E`)**: Touching any pen stroke or highlight instantly removes that entire stroke without affecting underlying PDF text or graphics.
-- **Undo (`Ctrl + Z`) & Redo (`Ctrl + Y`)**: Unlimited undo and redo history for all drawing, annotation, and page management actions.
+---
 
-### 5. Native Print Engine
-- Clean, internationalized Win32 print dialog:
-  - `Printer:` Auto-detects and lists all available system printers.
-  - `Page range`: Flexible selection between `All pages`, `Selected pages ([N] page/pages)`, or `Pages:`.
-  - Smart page range syntax supporting both commas and semicolons (e.g. `1-5 ; 1-5, 8`).
-  - `Subset:` Page filtering (`All pages`, `Odd pages only`, `Even pages only`) for easy manual duplex printing.
-  - `About to print:` Real-time preview of page count and print sequence.
-  - `Print options`: `Reverse print` (prints from last page to first page for face-up output trays), `Paper size:` (A4, Letter, Legal, A3, A5), `Print orientation:` (Portrait / Landscape), `Page per sheet:` (1, 2, 4, 8, 16), and `Copies`.
-  - Full compatibility with printers including Canon LBP2900 via Windows GDI CAPT spooler. maybe others too as long as it have drivers installed
+## Build & Packaging
 
-### 6. File Extraction & Smart Result Dialogs
-- **Extract to PDF**:
-  - Exports selected pages into a new PDF document, preserving all vector text and annotations.
-- **Extract to JPG**: idk what to describe
-
-### 7. You can add more PDFs into a single file!
-- Simply click "Insert PDF" in "Files" option and choose the PDF you want to add. Default add new pdf at the end of the running pdf file.
-
-## 🛠️ Build & Packaging Instructions
-
-### 1. Build Application:
+### 1. Build Application
 ```cmd
 build.bat
 ```
-*Builds the main executable `FeathrPDF.exe` and thumbnail provider `pdfthumb.dll` with `-O2` optimizations.*
+Compiles `FeathrPDF.exe` and the Windows Explorer thumbnail provider `pdfthumb.dll` into the root and `dist\FeathrPDF\`.
 
-### 2. Package Setup Wizard:
+### 2. Build Installer
 ```cmd
 build_installer.bat
 ```
-*Generates the standalone installer `FeathrPDF_Setup.exe` which does the install the app into your windows device. and no viruses i swear.*
+Packages `FeathrPDF_Setup.exe` via NSIS (`installer.nsi`) or Inno Setup (`installer.iss`) with optional Desktop/Start Menu shortcuts, `.pdf` file association, and Windows Explorer thumbnail registration.

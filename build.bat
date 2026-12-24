@@ -49,8 +49,8 @@ if not exist dist\FeathrPDF mkdir dist\FeathrPDF
 copy /y FeathrPDF.exe dist\FeathrPDF\ >nul
 copy /y pdfthumb.dll dist\FeathrPDF\ >nul
 copy /y pdfium.dll dist\FeathrPDF\ >nul
-copy /y app.ico dist\FeathrPDF\ >nul
-copy /y pdf_doc.ico dist\FeathrPDF\ >nul
+copy /y asset\app.ico dist\FeathrPDF\ >nul
+copy /y asset\pdf_doc.ico dist\FeathrPDF\ >nul
 if exist register_pdf_assoc.bat copy /y register_pdf_assoc.bat dist\FeathrPDF\ >nul
 
 :: Ensure built binaries have Medium Mandatory Integrity Level (never Low)
